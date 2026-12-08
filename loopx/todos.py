@@ -49,6 +49,7 @@ from .control_plane.todos.contract import (
     normalize_todo_task_repository,
     parse_todo_metadata_line,
     require_todo_excluded_agents,
+    require_todo_note,
     resolve_next_user_task_class,
     resolve_todo_continuation_policy,
     require_supported_todo_resume_when,
@@ -600,6 +601,8 @@ def add_todo_to_lines(
     evidence: str | None = None,
     updated_at: str | None = None,
 ) -> dict[str, Any]:
+    if note is not None:
+        note = require_todo_note(note)
     if validation_command and validation_command_json:
         raise ValueError(
             "--validation-command and --validation-command-json are mutually "
@@ -861,7 +864,7 @@ def add_todo_to_lines(
         "next_due_at": effective_metadata.get("next_due_at"),
         "expires_at": effective_metadata.get("expires_at"),
         "watch_only": effective_metadata.get("watch_only"),
-        "note": effective_metadata.get("note") or note,
+        "note": effective_metadata.get("note"),
         "evidence": effective_metadata.get("evidence") or evidence,
         "updated_at": effective_metadata.get("updated_at") or updated_at,
     }

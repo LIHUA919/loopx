@@ -40,6 +40,7 @@ from .contract import (
     normalize_todo_task_repository,
     parse_todo_metadata_line,
     require_supported_todo_resume_when,
+    require_todo_note,
 )
 from .completion_state import (
     TodoCompletionContinuation,
@@ -254,6 +255,8 @@ def apply_todo_update_to_lines(
     claim_only: bool = False,
     updated_at: str,
 ) -> dict[str, Any]:
+    if note is not None:
+        note = require_todo_note(note)
     normalized_resume_when = require_supported_todo_resume_when(resume_when)
     if normalized_resume_when and clear_resume_when:
         raise ValueError(

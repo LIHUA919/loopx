@@ -249,6 +249,24 @@ def compact_todo_text(value: Any) -> str:
     return " ".join(str(value or "").strip().split())
 
 
+def normalize_todo_note(value: Any) -> str | None:
+    """Return compacted note text, or None when the note is blank."""
+
+    if value is None:
+        return None
+    text = compact_todo_text(value)
+    return text or None
+
+
+def require_todo_note(value: Any) -> str:
+    """Reject a caller-supplied note that would not survive metadata write."""
+
+    note = normalize_todo_note(value)
+    if note is None:
+        raise ValueError("todo note must be non-empty public-safe text")
+    return note
+
+
 def normalize_todo_action_kind(value: Any) -> str | None:
     candidate = str(value or "").strip().lower()
     if not candidate:
@@ -1108,6 +1126,11 @@ _TODO_METADATA_FIELD_SCHEMA = (
         )
         for key in TODO_MONITOR_METADATA_FIELDS
     ),
+    _TodoMetadataField(
+        "note",
+        normalize_todo_note,
+        write_normalizer=normalize_todo_note,
+    ),
     *(
         _TodoMetadataField(
             key,
@@ -1115,7 +1138,6 @@ _TODO_METADATA_FIELD_SCHEMA = (
             write_normalizer=_truthy_value,
         )
         for key in (
-            "note",
             "evidence",
             "reason",
             "completed_at",

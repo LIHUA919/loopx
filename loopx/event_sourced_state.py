@@ -431,6 +431,29 @@ def backfill_todo_events_from_markdown(
                     privacy=privacy,
                 )
             )
+        note = compact_text(record.get("note"))
+        if note:
+            # Keep the note off the todo_added payload. Add-event ids are stable
+            # across re-backfill, so a new field there would conflict with
+            # events that were appended before notes were projected.
+            events.append(
+                make_state_event(
+                    event_id=_backfill_event_id(
+                        goal_id=normalized_goal_id,
+                        todo_id=todo_id,
+                        suffix="note",
+                    ),
+                    goal_id=normalized_goal_id,
+                    event_type=TODO_UPDATED,
+                    refs=refs,
+                    payload={
+                        "note": _redact_public_backfill_text(note, privacy=privacy)
+                    },
+                    recorded_at=recorded_at,
+                    producer=producer,
+                    privacy=privacy,
+                )
+            )
     return events
 
 
@@ -822,6 +845,10 @@ def _update_todo_from_event(todo: dict[str, Any], event: dict[str, Any]) -> None
         for key in TODO_MONITOR_METADATA_FIELDS:
             if payload.get(key):
                 todo[key] = compact_text(payload[key])
+        if payload.get("note"):
+            note = compact_text(payload.get("note"))
+            if note:
+                todo["note"] = note
         if payload.get("text") or payload.get("title"):
             title = compact_text(payload.get("text") or payload.get("title"))
             todo["title"] = title
