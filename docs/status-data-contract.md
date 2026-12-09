@@ -966,7 +966,14 @@ Item fields:
   structured item fields when present: `todo_id`, `role`, `status`,
   `priority`, `title`, `archive_state`, `source_section`, `index`, `text`,
   `task_class`, `action_kind`, `note`, `evidence`, `reason`, `completed_at`,
-  `updated_at`, `superseded_by`, and `claimed_by`. Todo summaries may also
+  `updated_at`, `superseded_by`, and `claimed_by`. A note supplied to
+  `todo add` or `todo update` is compacted public-safe text; a blank note is
+  rejected and does not write. Markdown event backfill projects that note on
+  a separate `todo_updated` event and leaves the `todo_added` payload
+  unchanged, so an add event appended before this projection stays
+  idempotent. Public event streams redact the note with the same
+  private-state redaction used for titles and evidence. Local-private streams
+  keep the workbench text. Todo summaries may also
   expose `claimed_open_count` and `unclaimed_open_count` so dashboards and
   heartbeat dispatchers can show soft ownership without inferring a lock.
   `claimed_by` is a visibility hint written through the todo CLI, not a lease
