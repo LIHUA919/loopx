@@ -27,10 +27,14 @@ from .control_plane.todos.contract import (
     normalize_todo_claimed_by,
 )
 from .project_prompt import (
+    render_cli_command_prefix,
     render_heartbeat_prompt_command,
     render_heartbeat_prompt_json_command,
     render_register_agent_command,
+    shell_arg_for_host,
+    shell_arg_or_placeholder,
 )
+from .thread_agent_binding import normalize_thread_id
 
 SCHEMA_VERSION = "loopx_host_loop_activation_v1"
 AGENT_TYPE_CATALOG_SCHEMA_VERSION = "loopx_agent_type_catalog_v0"
@@ -1241,6 +1245,108 @@ def _manual_activation(commands: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def _pi_bind_agent_thread_command(
+    *,
+    cli_bin: str,
+    runtime_root: str | None,
+    goal_id: str,
+    thread_id: str,
+    agent_id: str,
+) -> str:
+    """Name the Pi thread bind the blocked gate can actually execute."""
+
+    return (
+        f"{render_cli_command_prefix(cli_bin=cli_bin, runtime_root=runtime_root)} "
+        f"bind-agent-thread --goal-id {shell_arg_for_host(goal_id)} "
+        f"--thread-id {shell_arg_for_host(thread_id)} --host-surface pi "
+        f"--agent-id {shell_arg_or_placeholder(agent_id)} --execute"
+    )
+
+
+def _guide_blocked_pi_identity(
+    *,
+    surface: dict[str, Any],
+    identity_selection_gate: dict[str, Any],
+    fresh_registration: dict[str, Any] | None,
+    choices: list[dict[str, Any]],
+    fresh_agent_id: str,
+    goal_id: str,
+    cli_bin: str,
+    runtime_root: str | None,
+    thread_binding: dict[str, Any] | None,
+    gate_criterion: str,
+) -> None:
+    """Keep a token-less Pi packet from sending the agent at loopx_goal_activate.
+
+    CLI start-goal never mints pi_session_authority. The gate therefore names
+    bind-agent-thread and tells the user to send /loopx <goal> again.
+    """
+
+    thread_id = normalize_thread_id(
+        thread_binding.get("thread_id") if isinstance(thread_binding, dict) else None
+    )
+
+    def bind_command(agent: str) -> str | None:
+        if thread_id is None:
+            return None
+        return _pi_bind_agent_thread_command(
+            cli_bin=cli_bin,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            thread_id=thread_id,
+            agent_id=agent,
+        )
+
+    if fresh_registration is not None:
+        fresh_registration["bind_agent_thread_command"] = bind_command(fresh_agent_id)
+    for choice in choices:
+        agent = choice.get("agent_id")
+        if isinstance(agent, str) and agent:
+            choice["bind_agent_thread_command"] = bind_command(agent)
+    identity_selection_gate["pi_session_authority"] = {
+        "minted_by": "pi_extension",
+        "cli_mints_token": False,
+        "reentry_command": "/loopx <goal>",
+    }
+    bind_step = (
+        "Run the bind-agent-thread --execute command on the selected registration "
+        "or lane before todo writeback."
+        if thread_id is not None
+        else (
+            "This packet has no stable Pi thread id, so it cannot name "
+            "bind-agent-thread. Start Pi with LOOPX_PI_THREAD_ID or a session "
+            "file, then send /loopx <goal> again."
+        )
+    )
+    honest = (
+        "Do not call loopx_goal_activate from this packet. CLI start-goal never "
+        "mints pi_session_authority.token. After bind-agent-thread --execute "
+        "succeeds, the user must send /loopx <goal> again in the same Pi session "
+        "so the extension mints the token and arms the loop."
+    )
+    if fresh_registration is not None:
+        steps = [
+            "Register a fresh public-safe agent id from identity_selection_gate by default.",
+            "Only select an existing lane when the user explicitly requests takeover of that exact agent.",
+            bind_step,
+            honest,
+        ]
+    else:
+        steps = [
+            "Select one registered agent lane from identity_selection_gate; do not register a fresh agent.",
+            bind_step,
+            honest,
+        ]
+    surface["activation_steps"] = steps
+    surface["success_criteria"] = [
+        gate_criterion,
+        (
+            "The user sends /loopx <goal> again after the Pi thread is bound; "
+            "only that extension turn mints pi_session_authority."
+        ),
+    ]
+
+
 def build_host_loop_activation_packet(
     *,
     agent_type: str,
@@ -1466,6 +1572,21 @@ def build_host_loop_activation_packet(
             gate_criterion,
             *surface["success_criteria"],
         ]
+        if canonical == "pi":
+            _guide_blocked_pi_identity(
+                surface=surface,
+                identity_selection_gate=identity_selection_gate,
+                fresh_registration=(
+                    fresh_registration if isinstance(fresh_registration, dict) else None
+                ),
+                choices=choices,
+                fresh_agent_id=fresh_agent_id,
+                goal_id=goal_id,
+                cli_bin=cli_bin,
+                runtime_root=identity_runtime_root or runtime_root,
+                thread_binding=thread_binding,
+                gate_criterion=gate_criterion,
+            )
     return {
         "schema_version": SCHEMA_VERSION,
         "agent_type": canonical,

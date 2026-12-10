@@ -10,8 +10,12 @@ into a LoopX-governed visible goal loop.
   and shows the packet as a widget plus a transcript entry. With a goal text
   argument, runs `loopx start-goal --guided --project . --goal-text "<text>"
   --host-surface pi` and delivers the returned packet directly to the agent as
-  a follow-up user message (`sendUserMessage` with `triggerTurn`), so the
-  guided transaction starts without a popup box or a manual Enter step.
+  a follow-up user message (`sendUserMessage` with `triggerTurn`). A session
+  that is already bound starts that guided transaction without a popup box or
+  a manual Enter step. First-time identity setup keeps the selection packet:
+  the agent registers or selects a lane and runs `bind-agent-thread --execute`,
+  then the user sends `/loopx <goal>` again in the same Pi session. CLI
+  `start-goal` never mints `pi_session_authority.token`.
   Persistent sessions forward a stable, path-digested thread id. An existing
   binding can resume its registered lane; an unbound session retains the native
   identity-selection packet. A sole candidate is never automatic takeover
