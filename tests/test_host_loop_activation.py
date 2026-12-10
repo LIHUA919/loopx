@@ -261,6 +261,70 @@ def test_pi_is_an_exact_host_type_with_visible_goal_extension_activation() -> No
         packet["success_criteria"][0]
         == "The visible Pi session has a LoopX-backed goal bound through loopx_goal_activate."
     )
+    assert "loopx_goal_activate" in " ".join(packet["activation_steps"])
+
+
+def test_blocked_pi_identity_gate_names_bind_and_user_reentry() -> None:
+    fresh = build_host_loop_activation_packet(
+        agent_type="pi",
+        goal_id="fixture-goal",
+        fresh_agent_default=True,
+        thread_binding={"thread_id": "pi-session-1", "status": "missing"},
+    )
+    registration = fresh["identity_selection_gate"]["fresh_agent_registration"]
+    bind = registration["bind_agent_thread_command"]
+    assert "bind-agent-thread" in bind
+    assert "--thread-id pi-session-1" in bind
+    assert "--host-surface pi" in bind
+    assert "--agent-id <new-public-safe-agent-id>" in bind
+    assert bind.endswith("--execute")
+    assert fresh["identity_selection_gate"]["pi_session_authority"] == {
+        "minted_by": "pi_extension",
+        "cli_mints_token": False,
+        "reentry_command": "/loopx <goal>",
+    }
+    steps = " ".join(fresh["activation_steps"])
+    assert "Call loopx_goal_activate" not in steps
+    assert "bind-agent-thread --execute" in steps
+    assert "the user must send /loopx <goal> again" in steps
+
+    selection = build_host_loop_activation_packet(
+        agent_type="pi",
+        goal_id="fixture-goal",
+        registered_agents=["pi-lane"],
+        thread_binding={
+            "thread_id": "pi-session-1",
+            "status": "missing",
+            "selection_required": True,
+        },
+    )
+    assert selection["activation_state"] == "thread_binding_selection_required"
+    choice_bind = selection["identity_selection_gate"]["choices"][0][
+        "bind_agent_thread_command"
+    ]
+    assert "--agent-id pi-lane" in choice_bind
+    assert "Call loopx_goal_activate" not in " ".join(selection["activation_steps"])
+
+    unnamed = build_host_loop_activation_packet(
+        agent_type="pi",
+        goal_id="fixture-goal",
+        fresh_agent_default=True,
+    )
+    assert unnamed["identity_selection_gate"]["fresh_agent_registration"][
+        "bind_agent_thread_command"
+    ] is None
+    assert "cannot name bind-agent-thread" in " ".join(unnamed["activation_steps"])
+
+    other_host = build_host_loop_activation_packet(
+        agent_type="codex-app",
+        goal_id="fixture-goal",
+        fresh_agent_default=True,
+        thread_binding={"thread_id": "pi-session-1", "status": "missing"},
+    )
+    assert "Rerun onboarding with the selected --agent-id." in other_host[
+        "activation_steps"
+    ]
+    assert "pi_session_authority" not in other_host["identity_selection_gate"]
 
 
 def test_deepseek_harness_is_an_exact_host_type_with_external_loop_activation() -> None:
