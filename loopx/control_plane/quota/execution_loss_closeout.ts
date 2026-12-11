@@ -20,7 +20,7 @@ import {legacyGoalRegistrationIsActive} from "../goals/first_party_host_runtime.
 import {EXECUTION_LOSS_CLOSEOUT_SCHEMA, isExecutionLossCloseout} from "./execution_loss_closeout_record.ts";
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {canonicalTaskLease, canonicalLeaseTodoFact} from "../coordination/task_lease_state.ts";
-import {leaseIsActive} from "../work_items/task_lease_record.ts";
+import {leaseIsActive, type LeaseRecord} from "../work_items/task_lease_record.ts";
 import {decodeTaskLeaseProof} from "../coordination/task_lease_proof.ts";
 import {heartbeatReceiptBinding, heartbeatReceiptDetails, heartbeatReceiptFactFromEvent}
   from "./heartbeat_receipt_identity.ts";
@@ -141,6 +141,19 @@ function fencesPreparedGeneration(prepared: HeartbeatPreparedLease, lease: JsonO
     && createHash("sha256").update(lease.idempotency_key).digest("hex") !== prepared.prepared_lease_key_sha256;
 }
 
+/** The claim step records writer proof only. It never replaces an active lease. */
+function originalAgentCanRecordUnclaimedWriter(
+  todo: JsonObject, lease: LeaseRecord, agentId: string, now: Date,
+): boolean {
+  const claimedBy = typeof todo.claimed_by === "string" ? todo.claimed_by.trim() : "";
+  if (claimedBy !== "" || lease.owner !== agentId || !leaseIsActive(lease, now)
+      || todo.done === true || leaseRepositoryRejection(todo, lease) !== null) return false;
+  // A blank claimed_by is unset, but normalizeTodoAgent rejects it. Check
+  // exclusions on a copy so the observation still returns.
+  const fact = canonicalLeaseTodoFact({...todo, claimed_by: null});
+  return fact?.excluded_agents.includes(agentId) === false;
+}
+
 /** Read-only recovery advice; commit independently verifies this proof under its writer fence. */
 export async function observeFencedExecution(root: string, identity: ReturnType<typeof settlementIdentity>,
     receipt: JsonObject): Promise<JsonObject | null> {
@@ -178,7 +191,8 @@ export async function observeFencedExecution(root: string, identity: ReturnType<
   if (writerMatches) return null;
   return {original_prepared_epoch: prepared.prepared_lease_epoch, current_lease_epoch: lease.lease_epoch,
     current_lease_version: lease.version, current_owner: lease.owner,
-    current_control_writer_active: false, can_reclaim_control_writer: false};
+    current_control_writer_active: false,
+    can_reclaim_control_writer: originalAgentCanRecordUnclaimedWriter(todo, lease, identity.agent_id, now)};
 }
 
 function optionalAssignedReplan(receipt: JsonObject): boolean {

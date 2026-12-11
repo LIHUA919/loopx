@@ -151,6 +151,59 @@ for (const provider of ["file", "sqlite"] as const) {
       assert.equal(await observeFencedExecution(runtime, identity, {...receipt, details: {...details, ...patch}}), null);
     }
   });
+  providerTest(`${provider} unset claimed_by on the original agent's active lease offers the claim step`, async t => {
+    const {runtime, goal, store, lease} = await fixture(t, provider);
+    const identity = settlementIdentity({goal_id: goal, agent_id: "agent-a", todo_id: "todo_renew",
+      turn_instance_id: "original-turn"});
+    const details = {todo_id: "todo_renew", settlement_effect_id: identity.effect_id,
+      closeout_required: true, prepared_lease_required: true, ok: true, should_run: true,
+      must_attempt_work: true, delivery_allowed: true, quiet_noop_allowed: false,
+      prepared_lease_key_sha256: createHash("sha256").update(lease.idempotency_key).digest("hex"),
+      prepared_lease_version: lease.version, prepared_lease_epoch: lease.lease_epoch};
+    const receipt = {schema_version: "loopx_rollout_event_v0", event_kind: "quota_should_run",
+      event_id: "original-admission", goal_id: goal, agent_id: "agent-a", run_id: "original-turn",
+      recorded_at: "2026-09-13T10:01:00Z", status: "normal_run", details};
+    const unclaimed = {todo_id: "todo_renew", role: "agent", status: "open", done: false,
+      text: "Renew the canonical lease", archive_state: "active", task_class: "advancement_task"};
+    const renewed = {...lease, version: lease.version + 1, lease_epoch: lease.lease_epoch + 1,
+      idempotency_key: "execution-a-next", updated_at: "2026-09-13T10:05:00Z", expires_at: "2026-09-13T10:20:00Z"};
+    async function reseed(todo: Record<string, unknown>, nextLease: typeof renewed, operation: string) {
+      const loaded = await store.loadAuthority();
+      assert.equal(loaded.status, "loaded");
+      if (loaded.status !== "loaded") throw new Error("fixture head missing");
+      assert.equal((await store.commitAuthority({operation_id: operation, expected_provider_revision: loaded.provider_revision,
+        next_projection: authorityProjectionFixture(goal, [todo], [nextLease], "native", {handoff_mode: "hard_lease"}),
+        events: [], receipts: []})).status, "applied");
+    }
+    t.mock.timers.enable({apis: ["Date"], now: NOW});
+    await reseed(unclaimed, renewed, "reseed-unclaimed-active");
+    const lost = await observeFencedExecution(runtime, identity, receipt);
+    assert.equal(lost?.can_reclaim_control_writer, true);
+    assert.equal(lost?.current_owner, "agent-a");
+    assert.equal(lost?.current_control_writer_active, false);
+    assert.equal(lost?.current_lease_epoch, lease.lease_epoch + 1);
+    await reseed(unclaimed, {...renewed, owner: "agent-b", idempotency_key: "execution-b"}, "reseed-peer-lease");
+    assert.equal((await observeFencedExecution(runtime, identity, receipt))?.can_reclaim_control_writer, false);
+    await reseed({...unclaimed, claimed_by: "agent-b"}, renewed, "reseed-other-claim");
+    const otherClaim = await observeFencedExecution(runtime, identity, receipt);
+    assert.equal(otherClaim?.can_reclaim_control_writer, false);
+    assert.equal(otherClaim?.current_owner, "agent-a");
+    await reseed(unclaimed, {...renewed, expires_at: "2026-09-13T10:04:00Z"}, "reseed-inactive-lease");
+    const inactive = await observeFencedExecution(runtime, identity, receipt);
+    assert.equal(inactive?.can_reclaim_control_writer, false);
+    assert.equal(inactive?.current_owner, "agent-a");
+    await reseed({...unclaimed, excluded_agents: ["agent-a"]}, renewed, "reseed-excluded");
+    assert.equal((await observeFencedExecution(runtime, identity, receipt))?.can_reclaim_control_writer, false);
+    await reseed({...unclaimed, claimed_by: "agent-a"}, renewed, "reseed-already-claimed");
+    assert.equal(await observeFencedExecution(runtime, identity, receipt), null);
+    await reseed({...unclaimed, claimed_by: "   "}, renewed, "reseed-blank-claim");
+    const blankHead = await store.loadAuthority();
+    if (blankHead.status !== "loaded") throw new Error("fixture head missing");
+    assert.equal((blankHead.head.todos as Record<string, unknown>[])[0]!.claimed_by, "   ");
+    const blank = await observeFencedExecution(runtime, identity, receipt);
+    assert.equal(blank?.can_reclaim_control_writer, true);
+    assert.equal(blank?.current_owner, "agent-a");
+  });
   providerTest(`${provider} malformed receipt scopes cannot become a root wildcard`, async t => {
     const {store, request, lease, goal} = await fixture(t, provider);
     const command = {...acquireRequest(request), write_scopes: ["**"]};

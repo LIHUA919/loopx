@@ -100,7 +100,7 @@ def recovery_cli_actions(
         if proof.get("can_reclaim_control_writer") is True and lifecycle_actor_args:
             writer = shlex.quote(str(proof["current_owner"]))
             actions.extend([
-                "If the original Agent still owns this Todo and the lease is inactive, run the ordinary managed claim to obtain control-writer proof.",
+                "The original Agent holds the active lease and this Todo has no claimed_by. Run the ordinary managed claim to record control-writer proof without replacing the lease.",
                 f"{command_prefix} todo claim {scope}{lifecycle_actor_args} --claimed-by {writer} --thin",
                 inspect_lease,
             ])
