@@ -196,6 +196,13 @@ for (const provider of ["file", "sqlite"] as const) {
     assert.equal((await observeFencedExecution(runtime, identity, receipt))?.can_reclaim_control_writer, false);
     await reseed({...unclaimed, claimed_by: "agent-a"}, renewed, "reseed-already-claimed");
     assert.equal(await observeFencedExecution(runtime, identity, receipt), null);
+    await reseed({...unclaimed, claimed_by: "   "}, renewed, "reseed-blank-claim");
+    const blankHead = await store.loadAuthority();
+    if (blankHead.status !== "loaded") throw new Error("fixture head missing");
+    assert.equal((blankHead.head.todos as Record<string, unknown>[])[0]!.claimed_by, "   ");
+    const blank = await observeFencedExecution(runtime, identity, receipt);
+    assert.equal(blank?.can_reclaim_control_writer, true);
+    assert.equal(blank?.current_owner, "agent-a");
   });
   providerTest(`${provider} malformed receipt scopes cannot become a root wildcard`, async t => {
     const {store, request, lease, goal} = await fixture(t, provider);

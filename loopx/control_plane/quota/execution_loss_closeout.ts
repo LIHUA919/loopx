@@ -146,9 +146,12 @@ function originalAgentCanRecordUnclaimedWriter(
   todo: JsonObject, lease: LeaseRecord, agentId: string, now: Date,
 ): boolean {
   const claimedBy = typeof todo.claimed_by === "string" ? todo.claimed_by.trim() : "";
-  return claimedBy === "" && lease.owner === agentId && leaseIsActive(lease, now)
-    && todo.done !== true && leaseRepositoryRejection(todo, lease) === null
-    && canonicalLeaseTodoFact(todo)?.excluded_agents.includes(agentId) === false;
+  if (claimedBy !== "" || lease.owner !== agentId || !leaseIsActive(lease, now)
+      || todo.done === true || leaseRepositoryRejection(todo, lease) !== null) return false;
+  // A blank claimed_by is unset, but normalizeTodoAgent rejects it. Check
+  // exclusions on a copy so the observation still returns.
+  const fact = canonicalLeaseTodoFact({...todo, claimed_by: null});
+  return fact?.excluded_agents.includes(agentId) === false;
 }
 
 /** Read-only recovery advice; commit independently verifies this proof under its writer fence. */
