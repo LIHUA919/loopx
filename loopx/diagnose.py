@@ -42,6 +42,7 @@ from .control_plane.status.diagnose_projection import (
     _todo_summary as _todo_summary,
     _unregistered_goal_ids as _unregistered_goal_ids,
 )
+from .control_plane.quota.effective_action import EffectiveAction
 from .control_plane.todos.contract import normalize_required_capabilities
 from .paths import registry_project_root
 from .presentation.renderers.diagnose_markdown import (
@@ -148,6 +149,90 @@ def _agent_commands(
     return commands
 
 
+UNSCOPED_IDENTITY_QUERY_SCHEMA = "diagnose_identity_query_v1"
+UNSCOPED_IDENTITY_RETRY_AGENT = "<registered-agent-id>"
+UNSCOPED_IDENTITY_QUERY_ACTION = (
+    "This query omitted --agent-id. Select one registered agent id explicitly "
+    "and retry diagnose and quota should-run with that identity. Leave installed "
+    "heartbeats unchanged when the only fault is the omitted argument."
+)
+UNSCOPED_IDENTITY_QUERY_REASON = (
+    "quota should-run was called without --agent-id; the missing argument "
+    "is not evidence that an installed heartbeat is stale"
+)
+
+
+def _registered_agent_ids(upgrade: Mapping[str, object]) -> list[str]:
+    raw = upgrade.get("registered_agents")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    agents: list[str] = []
+    for agent in raw:
+        text = str(agent).strip()
+        if text and text not in agents:
+            agents.append(text)
+    return agents
+
+
+def _unscoped_identity_upgrade(
+    quota: Mapping[str, object],
+    *,
+    agent_id: str | None,
+) -> Mapping[str, object] | None:
+    """Return the missing-identity upgrade when it is not a registry migration."""
+    if agent_id:
+        return None
+    if quota.get("effective_action") != EffectiveAction.AUTOMATION_PROMPT_UPGRADE_REQUIRED.value:
+        return None
+    upgrade = quota.get("automation_prompt_upgrade")
+    if not isinstance(upgrade, Mapping):
+        return None
+    if upgrade.get("registry_migration_required") is True:
+        return None
+    if upgrade.get("blocks_should_run") is not True:
+        return None
+    if not _registered_agent_ids(upgrade):
+        return None
+    return upgrade
+
+
+def _apply_unscoped_identity_query(
+    packet: dict[str, object],
+    quota: Mapping[str, object],
+    *,
+    registry_path: Path,
+    limit: int,
+    agent_id: str | None,
+    available_capabilities: object = None,
+    capability_args: str | None = None,
+) -> None:
+    """Explain an omitted agent id without recommending a heartbeat rewrite."""
+    upgrade = _unscoped_identity_upgrade(quota, agent_id=agent_id)
+    if upgrade is None:
+        return
+    packet["recommended_action"] = UNSCOPED_IDENTITY_QUERY_ACTION
+    signals = packet.get("quota_signals")
+    if isinstance(signals, dict):
+        signals["recommended_action"] = UNSCOPED_IDENTITY_QUERY_ACTION
+        signals["reason"] = UNSCOPED_IDENTITY_QUERY_REASON
+    goal_id = packet.get("goal_id")
+    packet["identity_query"] = {
+        "schema_version": UNSCOPED_IDENTITY_QUERY_SCHEMA,
+        "scope": "unscoped",
+        "registered_agents": _registered_agent_ids(upgrade),
+        "listing_surface": "coordination.registered_agents",
+        "retry_agent_shape": UNSCOPED_IDENTITY_RETRY_AGENT,
+    }
+    packet["agent_commands"] = _agent_commands(
+        goal_id=str(goal_id) if isinstance(goal_id, str) and goal_id else None,
+        registry_path=registry_path,
+        limit=limit,
+        agent_id=UNSCOPED_IDENTITY_RETRY_AGENT,
+        available_capabilities=available_capabilities,
+        capability_args=capability_args,
+    )
+
+
 def _build_goal_packet(
     *,
     status_payload: Mapping[str, object],
@@ -169,7 +254,7 @@ def _build_goal_packet(
         if normalized_capabilities is not None
         else normalize_required_capabilities(available_capabilities)
     )
-    return {
+    packet = {
         "goal_id": goal_id or None,
         "packet_role": "evidence_for_agent_reasoning",
         "machine_signal": _machine_signal(status_payload=status_payload, item=item or None, quota=quota),
@@ -207,6 +292,16 @@ def _build_goal_packet(
             capability_args=capability_args,
         ),
     }
+    _apply_unscoped_identity_query(
+        packet,
+        quota,
+        registry_path=registry_path,
+        limit=limit,
+        agent_id=agent_id,
+        available_capabilities=available_capabilities,
+        capability_args=capability_args,
+    )
+    return packet
 
 
 def _apply_orphaned_goal_state_diagnosis(

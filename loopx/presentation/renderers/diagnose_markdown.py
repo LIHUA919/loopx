@@ -65,6 +65,20 @@ def _scheduler_hint_line(scheduler_hint: Mapping[str, object]) -> str | None:
     )
 
 
+def _identity_query_lines(selected: Mapping[str, object]) -> list[str]:
+    identity_query = _as_mapping(selected.get("identity_query"))
+    if identity_query.get("scope") != "unscoped":
+        return []
+    agents = ", ".join(
+        str(agent) for agent in _as_items(identity_query.get("registered_agents"))
+    )
+    return [
+        "- identity_query: scope=unscoped "
+        f"registered_agents={agents or 'none'} "
+        f"retry_agent_shape={identity_query.get('retry_agent_shape')}"
+    ]
+
+
 def _append_machine_signals(
     lines: list[str],
     selected: Mapping[str, object],
@@ -81,6 +95,7 @@ def _append_machine_signals(
             f"- waiting_on: `{selected.get('waiting_on')}`",
             f"- severity: `{selected.get('severity')}`",
             f"- recommended_action: {markdown_scalar(selected.get('recommended_action'))}",
+            *_identity_query_lines(selected),
             f"- user_question: {markdown_scalar(selected.get('user_question'))}",
             f"- user_todo_open_count: `{todo_evidence.get('user_open_count')}`",
             f"- agent_todo_open_count: `{todo_evidence.get('agent_open_count')}`",
