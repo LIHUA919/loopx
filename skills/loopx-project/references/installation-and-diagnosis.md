@@ -118,6 +118,18 @@ If the target goal is known:
 loopx diagnose --goal-id <STABLE_GOAL_ID>
 ```
 
+When that goal registers peer agents, pass one explicit registered identity:
+
+```bash
+loopx diagnose --goal-id <STABLE_GOAL_ID> --agent-id <REGISTERED_AGENT_ID>
+```
+
+An unscoped `diagnose` keeps the missing-identity guard. It explains that the
+query itself omitted `--agent-id`, lists `coordination.registered_agents`, and
+shows a retry shape. It does not infer the caller, and it does not recommend
+regenerating installed heartbeats only because the argument was omitted. A
+registry migration or a confirmed stale automation remains a separate repair.
+
 The `diagnose` command is not the final judge. It returns compact
 `status`, `quota should-run`, todo, interaction-contract, and boundary signals
 plus a reasoning checklist. Use those signals as evidence, then answer in your
