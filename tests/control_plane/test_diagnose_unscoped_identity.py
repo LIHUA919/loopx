@@ -106,6 +106,28 @@ def test_registry_migration_still_recommends_heartbeat_repair() -> None:
     assert all("--agent-id" not in command for command in commands)
 
 
+def test_other_quota_decisions_keep_their_explanation() -> None:
+    for action, text in (
+        ("terminal_no_followup", "the goal frontier is terminal and has no follow-up"),
+        ("heartbeat_settled_skip", "the receipt-bound work binding is already settled"),
+    ):
+        quota = _quota(migration=False)
+        quota["effective_action"] = action
+        quota["recommended_action"] = text
+        quota["reason"] = text
+        packet = _packet(quota, agent_id=None)
+        signals = packet["quota_signals"]
+        commands = packet["agent_commands"]
+        assert isinstance(signals, dict)
+        assert isinstance(commands, list)
+        assert packet["recommended_action"] == text
+        assert signals["recommended_action"] == text
+        assert signals["reason"] == text
+        assert signals["effective_action"] == action
+        assert "identity_query" not in packet
+        assert all(UNSCOPED_IDENTITY_RETRY_AGENT not in command for command in commands)
+
+
 def test_explicit_agent_id_is_not_rewritten_as_unscoped() -> None:
     packet = _packet(_quota(migration=False), agent_id="codex-side-bypass")
     assert "identity_query" not in packet

@@ -42,6 +42,7 @@ from .control_plane.status.diagnose_projection import (
     _todo_summary as _todo_summary,
     _unregistered_goal_ids as _unregistered_goal_ids,
 )
+from .control_plane.quota.effective_action import EffectiveAction
 from .control_plane.todos.contract import normalize_required_capabilities
 from .paths import registry_project_root
 from .presentation.renderers.diagnose_markdown import (
@@ -180,6 +181,8 @@ def _unscoped_identity_upgrade(
 ) -> Mapping[str, object] | None:
     """Return the missing-identity upgrade when it is not a registry migration."""
     if agent_id:
+        return None
+    if quota.get("effective_action") != EffectiveAction.AUTOMATION_PROMPT_UPGRADE_REQUIRED.value:
         return None
     upgrade = quota.get("automation_prompt_upgrade")
     if not isinstance(upgrade, Mapping):
