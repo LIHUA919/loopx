@@ -12,7 +12,7 @@ import type { JsonObject } from "../runtime_decode.ts";
 import { jsonObject, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
+import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
 import {recoverableProgress} from "./managed_progress.ts";
@@ -724,7 +724,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
         || request.work_kind !== "native_turn" || request.turn_instance_id !== "managed-session.preview"
         || request.todo_id != null || creation || params.workspace_repair !== undefined
         || typeof session.managed_worktree_registration !== "string"
-        || !/^[a-f0-9]{64}$/.test(session.managed_worktree_registration)) {
+        || !BARE_SHA256_PATTERN.test(session.managed_worktree_registration)) {
       throw new EffectRuntimeRequestError("only an idle enrolled Session may restore its original worktree");
     }
     return {restore_worktree: true};
