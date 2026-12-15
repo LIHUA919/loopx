@@ -78,15 +78,23 @@ def _read_pending_inbox_items(
         return []
     from ...control_plane.collaboration.inbox import pending as inbox_pending
 
+    # pending() returns one page object. Iterating it yields field names, not
+    # requests. has_more means later requests exist, so that page is not a
+    # complete inbox observation and must not replace the last verified hash.
     try:
         inbox_raw = inbox_pending(runtime_root, goal_id=goal_id, agent_id=agent_id)
-        return [
-            {"request_id": row["request_id"], "source_id": row.get("source_id")}
-            for row in inbox_raw
-            if isinstance(row, dict) and row.get("request_id")
-        ]
     except (OSError, ValueError) as exc:
         raise RuntimeError("steward monitor inbox signal temporarily unavailable") from exc
+    if not isinstance(inbox_raw, Mapping):
+        raise RuntimeError("steward monitor inbox signal temporarily unavailable")
+    rows = inbox_raw.get("items")
+    if not isinstance(rows, list) or inbox_raw.get("has_more") is True:
+        raise RuntimeError("steward monitor inbox signal temporarily unavailable")
+    return [
+        {"request_id": row["request_id"], "source_id": row.get("source_id")}
+        for row in rows
+        if isinstance(row, dict) and row.get("request_id")
+    ]
 
 
 def _normalize_repo_slug(raw_slug: object) -> str | None:

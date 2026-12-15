@@ -948,6 +948,85 @@ def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
     assert any("--note" in cmd and "rearm-followup:poll-seam-1" in cmd for cmd in seen_rearm_cmds)
 
 
+def test_signal_monitor_reads_pending_inbox_page_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pending inbox facts come from the page items, and a partial page fails closed."""
+    bindings = _StubBindings(
+        tmp_path / "bindings.json",
+        core_responses={
+            "collaboration.steward.monitor.observation": {"result_hash": "p-hash", "material_change": False},
+            "collaboration.steward.monitor.signal_observation": {
+                "result_hash": "sig-inbox", "material_change": False,
+            },
+        },
+    )
+    controller = _StubController(tmp_path, bindings=bindings)
+    fg = controller.store.create_session(
+        session_id="sess-inbox", goal_id="loopx-manager", agent_id="steward",
+        adapter_kind="codex", upstream_thread_id="thread-inbox",
+    )
+    actor = {"goal_id": "steward-agent-inbox", "agent_id": "steward", "session_id": fg["session_id"]}
+    todo = {
+        "todo_id": "todo-inbox-1", "target_key": "repo-prs", "text": "Watch repo PRs",
+        "task_repository": "git:github.com/org/repo", "priority": "P1", "result_hash": "prev-hash",
+    }
+    monkeypatch.setattr(
+        steward_monitor, "_observe_github_repository_prs",
+        lambda slug, backfill_comments=False: {"repository": slug, "items": []},
+    )
+    pages: list[dict[str, object]] = []
+
+    def fake_pending(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return pages[-1]
+
+    monkeypatch.setattr("loopx.control_plane.collaboration.inbox.pending", fake_pending)
+    monitor = StewardMonitor(_as_controller(controller))
+    pages.append({
+        "ok": True,
+        "has_more": False,
+        "items": [{
+            "request_id": "req-1",
+            "source_id": "src-1",
+            "message": "do not copy the brief",
+        }],
+    })
+    observation, successor_args = monitor._collect_signal_monitor(actor, {}, todo)
+    assert observation["material_change"] is False and successor_args == []
+    signal_payloads = [
+        payload for command, payload in bindings.core_calls
+        if command == "collaboration.steward.monitor.signal_observation"
+    ]
+    assert signal_payloads[-1]["inbox_items"] == [{"request_id": "req-1", "source_id": "src-1"}]
+    snap_path = steward_monitor_snapshot_path(
+        controller.coordination_runtime_root, "steward-agent-inbox", "todo-inbox-1"
+    )
+    assert json.loads(snap_path.read_text(encoding="utf-8"))["inbox_items"] == [
+        {"request_id": "req-1", "source_id": "src-1"}
+    ]
+    original_snapshot = snap_path.read_bytes()
+    signal_calls = len(signal_payloads)
+
+    pages.append({
+        "ok": True,
+        "has_more": True,
+        "next_cursor": "1:scope:req-1",
+        "items": [{"request_id": "req-2", "source_id": "src-2"}],
+    })
+    with pytest.raises(RuntimeError, match="inbox signal temporarily unavailable"):
+        monitor._collect_signal_monitor(actor, {}, todo)
+    assert snap_path.read_bytes() == original_snapshot
+    assert len([
+        command for command, _payload in bindings.core_calls
+        if command == "collaboration.steward.monitor.signal_observation"
+    ]) == signal_calls
+
+    pages.append({"ok": True, "has_more": False})
+    with pytest.raises(RuntimeError, match="inbox signal temporarily unavailable"):
+        monitor._collect_signal_monitor(actor, {}, todo)
+    assert snap_path.read_bytes() == original_snapshot
+
+
 def test_steward_monitor_failure_modes_and_negative_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
