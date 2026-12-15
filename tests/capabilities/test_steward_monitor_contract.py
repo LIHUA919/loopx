@@ -951,7 +951,7 @@ def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
 def test_signal_monitor_reads_pending_inbox_page_items(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pending inbox facts come from the page items, and a partial page fails closed."""
+    """Pending inbox facts come from every page, and a broken cursor fails closed."""
     bindings = _StubBindings(
         tmp_path / "bindings.json",
         core_responses={
@@ -975,14 +975,16 @@ def test_signal_monitor_reads_pending_inbox_page_items(
         steward_monitor, "_observe_github_repository_prs",
         lambda slug, backfill_comments=False: {"repository": slug, "items": []},
     )
-    pages: list[dict[str, object]] = []
+    scripted: list[dict[str, object]] = []
+    seen_cursors: list[object] = []
 
-    def fake_pending(*_args: object, **_kwargs: object) -> dict[str, object]:
-        return pages[-1]
+    def fake_pending(*_args: object, cursor: str | None = None, **_kwargs: object) -> dict[str, object]:
+        seen_cursors.append(cursor)
+        return scripted.pop(0)
 
     monkeypatch.setattr("loopx.control_plane.collaboration.inbox.pending", fake_pending)
     monitor = StewardMonitor(_as_controller(controller))
-    pages.append({
+    scripted.append({
         "ok": True,
         "has_more": False,
         "items": [{
@@ -1004,27 +1006,53 @@ def test_signal_monitor_reads_pending_inbox_page_items(
     assert json.loads(snap_path.read_text(encoding="utf-8"))["inbox_items"] == [
         {"request_id": "req-1", "source_id": "src-1"}
     ]
+    assert seen_cursors == [None]
     original_snapshot = snap_path.read_bytes()
     signal_calls = len(signal_payloads)
 
-    pages.append({
+    scripted.extend([
+        {
+            "ok": True,
+            "has_more": True,
+            "next_cursor": "1:scope:req-1",
+            "items": [{"request_id": "req-2", "source_id": "src-2"}],
+        },
+        {
+            "ok": True,
+            "has_more": False,
+            "items": [{"request_id": "req-3", "source_id": "src-3"}],
+        },
+    ])
+    observation, successor_args = monitor._collect_signal_monitor(actor, {}, todo)
+    assert observation["material_change"] is False and successor_args == []
+    assert seen_cursors == [None, None, "1:scope:req-1"]
+    paged_items = [
+        {"request_id": "req-2", "source_id": "src-2"},
+        {"request_id": "req-3", "source_id": "src-3"},
+    ]
+    signal_payloads = [
+        payload for command, payload in bindings.core_calls
+        if command == "collaboration.steward.monitor.signal_observation"
+    ]
+    assert len(signal_payloads) == signal_calls + 1
+    assert signal_payloads[-1]["inbox_items"] == paged_items
+    assert json.loads(snap_path.read_text(encoding="utf-8"))["inbox_items"] == paged_items
+    paged_snapshot = snap_path.read_bytes()
+    assert paged_snapshot != original_snapshot
+
+    scripted.append({
         "ok": True,
         "has_more": True,
-        "next_cursor": "1:scope:req-1",
-        "items": [{"request_id": "req-2", "source_id": "src-2"}],
+        "items": [{"request_id": "req-4", "source_id": "src-4"}],
     })
     with pytest.raises(RuntimeError, match="inbox signal temporarily unavailable"):
         monitor._collect_signal_monitor(actor, {}, todo)
-    assert snap_path.read_bytes() == original_snapshot
-    assert len([
-        command for command, _payload in bindings.core_calls
-        if command == "collaboration.steward.monitor.signal_observation"
-    ]) == signal_calls
+    assert snap_path.read_bytes() == paged_snapshot
 
-    pages.append({"ok": True, "has_more": False})
+    scripted.append({"ok": True, "has_more": False})
     with pytest.raises(RuntimeError, match="inbox signal temporarily unavailable"):
         monitor._collect_signal_monitor(actor, {}, todo)
-    assert snap_path.read_bytes() == original_snapshot
+    assert snap_path.read_bytes() == paged_snapshot
 
 
 def test_steward_monitor_failure_modes_and_negative_paths(

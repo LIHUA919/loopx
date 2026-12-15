@@ -67,6 +67,16 @@ def _accepts_backfill_comments(fn: Callable[..., object]) -> bool:
     )
 
 
+# pending() returns at most one page. Follow its cursor instead of treating
+# that normal page boundary as an unavailable inbox. The cap only stops a
+# cursor that never ends; an unfinished walk must not replace the last hash.
+_INBOX_SIGNAL_PAGE_LIMIT = 32
+
+
+def _inbox_signal_unavailable() -> RuntimeError:
+    return RuntimeError("steward monitor inbox signal temporarily unavailable")
+
+
 def _read_pending_inbox_items(
     runtime_root: Path,
     *,
@@ -78,23 +88,41 @@ def _read_pending_inbox_items(
         return []
     from ...control_plane.collaboration.inbox import pending as inbox_pending
 
-    # pending() returns one page object. Iterating it yields field names, not
-    # requests. has_more means later requests exist, so that page is not a
-    # complete inbox observation and must not replace the last verified hash.
+    collected: list[dict[str, object]] = []
+    seen_ids: set[object] = set()
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
     try:
-        inbox_raw = inbox_pending(runtime_root, goal_id=goal_id, agent_id=agent_id)
+        for _page_index in range(_INBOX_SIGNAL_PAGE_LIMIT):
+            inbox_raw = inbox_pending(
+                runtime_root, goal_id=goal_id, agent_id=agent_id, cursor=cursor,
+            )
+            if not isinstance(inbox_raw, Mapping):
+                raise _inbox_signal_unavailable()
+            rows = inbox_raw.get("items")
+            if not isinstance(rows, list):
+                raise _inbox_signal_unavailable()
+            for row in rows:
+                if not isinstance(row, dict) or not row.get("request_id"):
+                    continue
+                request_id = row["request_id"]
+                if request_id in seen_ids:
+                    raise _inbox_signal_unavailable()
+                seen_ids.add(request_id)
+                collected.append({
+                    "request_id": request_id,
+                    "source_id": row.get("source_id"),
+                })
+            if inbox_raw.get("has_more") is not True:
+                return collected
+            next_cursor = inbox_raw.get("next_cursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                raise _inbox_signal_unavailable()
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
     except (OSError, ValueError) as exc:
-        raise RuntimeError("steward monitor inbox signal temporarily unavailable") from exc
-    if not isinstance(inbox_raw, Mapping):
-        raise RuntimeError("steward monitor inbox signal temporarily unavailable")
-    rows = inbox_raw.get("items")
-    if not isinstance(rows, list) or inbox_raw.get("has_more") is True:
-        raise RuntimeError("steward monitor inbox signal temporarily unavailable")
-    return [
-        {"request_id": row["request_id"], "source_id": row.get("source_id")}
-        for row in rows
-        if isinstance(row, dict) and row.get("request_id")
-    ]
+        raise _inbox_signal_unavailable() from exc
+    raise _inbox_signal_unavailable()
 
 
 def _normalize_repo_slug(raw_slug: object) -> str | None:
