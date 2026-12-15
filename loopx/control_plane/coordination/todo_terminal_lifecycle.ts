@@ -1,5 +1,6 @@
 import {ClaimWorkspaceMismatch, claimExecutionReference, claimExecutionProof, type ClaimWorkspaceObserver} from "./claim_execution.ts";
-import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
+import {LEASE_WORKSPACE_DIVERGENCE, TaskLeaseAcquireError} from "../work_items/task_lease_record.ts";
+import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {claimExecutionRecovery} from "./claim_execution_recovery.ts";
 import {executeCoordinationTodoClaim} from "./todo_claim.ts";
 import {HANDOFF_MODE_RETIRED_REASON} from "./handoff_mode_policy.ts";
@@ -635,8 +636,18 @@ function activeLease(lease: JsonObject | undefined, now: Date): boolean {
   if (lease === undefined || lease.status !== "active" || typeof lease.expires_at !== "string") {
     return false;
   }
-  const expiresAt = new Date(lease.expires_at);
-  return !Number.isNaN(expiresAt.valueOf()) && expiresAt.valueOf() > now.valueOf();
+  // Date.parse rolls hour 24 to the next midnight and February 30 into March.
+  // Those tokens are not deadlines, so complete and supersede must not treat
+  // the lease as active or retire it.
+  const expiresAt = parseIsoTimestamp(lease.expires_at);
+  if (expiresAt === null) {
+    throw new TaskLeaseAcquireError(
+      "active lease expires_at must be a valid timestamp",
+      "corrupt_lease",
+      {expires_at: lease.expires_at},
+    );
+  }
+  return expiresAt.valueOf() > now.valueOf();
 }
 
 function leaseFact(lease: JsonObject | undefined, now: Date): JsonObject | null {
