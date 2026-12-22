@@ -50,9 +50,11 @@ from .group_history import (
 )
 from .group_history_cursor import group_history_source_fingerprint
 from .inbox_reactions import (
+    _event_bot_addressed,
     _load_turn_start_reads,
     ensure_lark_event_inbox_received_reaction,
     lark_inbox_pending_turn_start_read_message_ids,
+    pending_lark_inbox_turn_start_urgent_count,
     record_lark_inbox_turn_start_reads,
 )
 from .private_json import write_private_json_atomic
@@ -212,6 +214,28 @@ def _events_for_route(
     ]
 
 
+def _unacked_reply_route_bot_mention_count(
+    config: Mapping[str, Any], *, limit: int
+) -> int:
+    """Count still-pending @Bot mentions on reply-enabled configured routes."""
+
+    bound = max(1, min(int(limit), 100))
+    count = 0
+    for route in config.get("routes") or ():
+        inbox = route.get("inbox") if isinstance(route, Mapping) else None
+        if not isinstance(inbox, Mapping) or inbox.get("reply", {}).get("enabled") is not True:
+            continue
+        inbox_path = Path(inbox["inbox_path"])
+        if not inbox_path.is_dir():
+            continue
+        count += pending_lark_inbox_turn_start_urgent_count(
+            inbox=inbox_path, limit=bound - count,
+        )
+        if count >= bound:
+            return bound
+    return count
+
+
 def _route_requires_attention_for_turn_start_read(
     *, config: Mapping[str, Any], route: Mapping[str, Any]
 ) -> bool:
@@ -234,13 +258,13 @@ def _turn_start_read_candidate_ids(
     historical_context_only: bool,
     page_size: int,
     backlog_cursor_message_id: str | None,
-) -> tuple[list[str], str | None]:
+) -> tuple[list[str], str | None, list[str]]:
     if historical_context_only:
-        return [str(event["message_id"]) for event in page_events], None
+        return [str(event["message_id"]) for event in page_events], None, []
     inbox_config = route["inbox"]
     inbox_path = Path(inbox_config["inbox_path"])
     if not inbox_path.is_dir():
-        return [], None
+        return [], None, []
     processed = _load_processed(inbox_path / "processed.json")
     already_read = _load_turn_start_reads(inbox_path)
     require_attention = _route_requires_attention_for_turn_start_read(
@@ -266,6 +290,7 @@ def _turn_start_read_candidate_ids(
         return True
 
     candidates: list[str] = []
+    urgent_candidates: list[str] = []
     seen_candidates: set[str] = set()
     page_event_ids: set[str] = set()
     decoded_count = 0
@@ -285,6 +310,8 @@ def _turn_start_read_candidate_ids(
         if _eligible(event) and mid not in seen_candidates:
             seen_candidates.add(mid)
             candidates.append(mid)
+            if _event_bot_addressed(event):
+                urgent_candidates.append(mid)
 
     remaining_budget = max(0, int(page_size) - decoded_count)
     next_backlog_cursor: str | None = None
@@ -332,7 +359,9 @@ def _turn_start_read_candidate_ids(
                     continue
                 seen_candidates.add(mid)
                 candidates.append(mid)
-    return candidates, next_backlog_cursor
+                if _event_bot_addressed(event):
+                    urgent_candidates.append(mid)
+    return candidates, next_backlog_cursor, urgent_candidates
 
 
 def _dispatch_cursor_path(project: Path, *, source_fingerprint: str) -> Path:
@@ -706,7 +735,7 @@ def _route_receipt(
                     "local_private_state_mutated": bool(ingest["write_performed"]),
                 }
             try:
-                candidate_message_ids, next_backlog_cursor_message_id = (
+                candidate_message_ids, next_backlog_cursor_message_id, urgent_message_ids = (
                     _turn_start_read_candidate_ids(
                         config=config,
                         route=route,
@@ -721,6 +750,11 @@ def _route_receipt(
                 first_read_count = record_lark_inbox_turn_start_reads(
                     inbox=route["inbox"]["inbox_path"],
                     message_ids=candidate_message_ids,
+                    urgent_message_ids=(
+                        urgent_message_ids
+                        if route["inbox"]["reply"].get("enabled") is True
+                        else ()
+                    ),
                 )
                 reaction_enabled = emit_received_reactions and bool(
                     route["inbox"]["reply"].get("received_reaction_emoji")
@@ -1025,7 +1059,21 @@ def sync_lark_turn_start_inbox(
         )
         for receipt in receipts
     )
-    agent_read_required = bool(observation_count)
+    # First-read receipts stay idempotent. Unacknowledged @Bot mentions on
+    # reply-enabled routes still require an Agent drain until ACK.
+    urgent_pending_count = 0
+    if not historical_context_only:
+        try:
+            urgent_pending_count = _unacked_reply_route_bot_mention_count(
+                config, limit=int(policy["page_size"]),
+            )
+        except (OSError, TypeError, ValueError):
+            urgent_pending_count = 0
+    agent_read_required = bool(observation_count or urgent_pending_count)
+    # observed requires a positive observation_count. Sticky unacked mentions
+    # reuse the bounded urgent pending count when this turn placed no new reads.
+    if agent_read_required and observation_count == 0:
+        observation_count = urgent_pending_count
     if failures and agent_read_required:
         status = "partial"
         error_code = "route_sync_partial"
@@ -1046,6 +1094,7 @@ def sync_lark_turn_start_inbox(
         "schema_version": SYNC_SCHEMA_VERSION,
         "status": status,
         "observation_count": observation_count,
+        "urgent_pending_count": urgent_pending_count,
         "agent_read_required": agent_read_required,
         "external_reads_performed": any(
             receipt.get("external_read_performed") is True for receipt in receipts

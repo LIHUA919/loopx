@@ -19,7 +19,12 @@ from loopx.extensions.lark import turn_start_sync as turn_start_sync_module
 from loopx.extensions.lark import inbox_reactions as inbox_reactions_module
 from loopx.extensions.lark.event_collector import load_lark_event_collector_config
 from loopx.extensions.lark.event_inbox import project_lark_event_inbox_urgency
-from loopx.extensions.lark.inbox_reactions import lark_inbox_reaction_receipts
+from loopx.extensions.lark.inbox_reactions import (
+    lark_inbox_pending_turn_start_read_message_ids,
+    lark_inbox_reaction_receipts,
+    pending_lark_inbox_turn_start_urgent_count,
+    record_lark_inbox_turn_start_reads,
+)
 from loopx.extensions.lark.routed_inbox import project_routed_lark_event_inbox_urgency
 from loopx.extensions.lark.turn_start_sync import sync_lark_turn_start_inbox
 
@@ -1330,6 +1335,7 @@ def test_turn_start_sync_requires_an_agent_material_triage_lane(
 
 def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_readonly(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from loopx.extensions.lark.event_collector_routes import (
         reconcile_lark_event_collector_route,
@@ -1453,7 +1459,13 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
         == "Get"
     )
 
-    # Third turn: idempotent — no duplicate observation or reaction.
+    # Legacy ledgers recorded first reads before urgent_message_ids existed.
+    reads_path = inbox / "reactions" / "turn-start-reads.json"
+    reads_payload = json.loads(reads_path.read_text(encoding="utf-8"))
+    reads_payload.pop("urgent_message_ids", None)
+    reads_path.write_text(json.dumps(reads_payload), encoding="utf-8")
+
+    # Third turn: first-read is idempotent, but unacked @Bot mentions stay urgent.
     third_runner = ReactionPageRunner([_page()])
     third = sync_lark_turn_start_inbox(
         project=project,
@@ -1461,11 +1473,39 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
         runner=third_runner,
         now=datetime(2026, 8, 26, 10, 10, tzinfo=UTC),
     )
-    assert third["status"] == "empty"
-    assert third["observation_count"] == 0
-    assert third["agent_read_required"] is False
+    assert third["status"] == "observed"
+    assert third["observation_count"] == 2
+    assert third["urgent_pending_count"] == 2
+    assert third["agent_read_required"] is True
     assert third["received_reaction_count"] == 0
     assert not any("reactions" in call for call in third_runner.calls)
+
+    monkeypatch.setattr(
+        lark_inbox_cli,
+        "_resolve_lark_activation",
+        lambda *_args, **_kwargs: {},
+    )
+    monkeypatch.setattr(
+        lark_inbox_cli,
+        "sync_lark_turn_start_inbox",
+        lambda **_kwargs: third,
+    )
+    dispatch = dispatch_turn_start_hooks(
+        [
+            lark_inbox_cli.build_lark_turn_start_inbox_hook(
+                project=project,
+                config_path=config,
+                runtime_root_arg=None,
+                required_read_command="loopx lark-inbox drain --goal-id fixture",
+            )
+        ]
+    )
+    assert dispatch["failures"] == []
+    assert dispatch["results"][0]["status"] == "observed"
+    assert dispatch["results"][0]["observation_count"] >= 2
+    assert dispatch["results"][0]["agent_read_required"] is True
+    monkeypatch.undo()
+    assert "urgent_message_ids" in json.loads(reads_path.read_text(encoding="utf-8"))
 
     # Processing lifecycle adds OnIt while retaining Get by default on the WS-captured reply.
     processing_calls: list[list[str]] = []
@@ -1676,3 +1716,76 @@ def test_turn_start_sync_large_ws_backlog_stays_o_page_size_on_empty_history(
     assert result["agent_read_required"] is True
     # Must stay strictly O(page_size) (<= 20 decodes), never scanning all 120 files.
     assert decode_calls <= 20
+
+
+def _write_inbox_event(inbox: Path, message_id: str, *, addressed: bool) -> None:
+    (inbox / f"{message_id}.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_event_v0",
+                "event_id": message_id,
+                "message_id": message_id,
+                "create_time": "2026-08-26T09:00:00Z",
+                "content": f"fixture {message_id}",
+                "sender_type": "user",
+                "addressed_to_bot": addressed,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_legacy_urgent_backfill_survives_new_reads_and_settled_prune(
+    tmp_path: Path,
+) -> None:
+    inbox = tmp_path / "inbox"
+    (inbox / "reactions").mkdir(parents=True)
+    _write_inbox_event(inbox, "om_legacy_mention", addressed=True)
+    _write_inbox_event(inbox, "om_settled_ambient", addressed=False)
+    _write_inbox_event(inbox, "om_new_mention", addressed=True)
+    reads_path = inbox / "reactions" / "turn-start-reads.json"
+    reads_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_turn_start_reads_v0",
+                "message_ids": ["om_legacy_mention", "om_settled_ambient"],
+                "updated_at": "2026-08-26T10:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    recorded = record_lark_inbox_turn_start_reads(
+        inbox=inbox,
+        message_ids=("om_new_mention",),
+        urgent_message_ids=("om_new_mention",),
+    )
+    payload = json.loads(reads_path.read_text(encoding="utf-8"))
+    assert recorded == 1
+    assert set(payload["urgent_message_ids"]) == {"om_legacy_mention", "om_new_mention"}
+    assert pending_lark_inbox_turn_start_urgent_count(inbox=inbox, limit=10) == 2
+
+    reads_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_turn_start_reads_v0",
+                "message_ids": ["om_legacy_mention", "om_settled_ambient"],
+                "updated_at": "2026-08-26T10:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (inbox / "processed.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "lark_event_inbox_processed_v0",
+                "message_ids": ["om_settled_ambient"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pending = lark_inbox_pending_turn_start_read_message_ids(inbox=inbox)
+    pruned = json.loads(reads_path.read_text(encoding="utf-8"))
+    assert pending == ["om_legacy_mention"]
+    assert pruned["urgent_message_ids"] == ["om_legacy_mention"]
+    assert pending_lark_inbox_turn_start_urgent_count(inbox=inbox, limit=10) == 1

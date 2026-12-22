@@ -568,6 +568,18 @@ test("routed inbox reserves replies and shares the remaining places by route", (
   assert.deepEqual(selectRoutedInboxPage({ rows: [
     [0, 1, false], [0, 1, false], [0, 2, false], [0, 3, true],
   ], limit: 4 }), [3, 0, 2, 1]);
+  assert.deepEqual(selectRoutedInboxPage({ rows: [
+    [0, null, false], [1, null, false, null, true], [2, 1, false],
+  ], limit: 1 }), [1]);
+  assert.deepEqual(selectRoutedInboxPage({ rows: [
+    [0, null, false], [1, 1, false, null, true],
+  ], limit: 1 }), [0]);
+  assert.deepEqual(selectRoutedInboxPage({ rows: [
+    [0, 1, false], [1, 1, false, null, true], [2, null, false],
+  ], limit: 1 }), [2]);
+  assert.deepEqual(selectRoutedInboxPage({ rows: [
+    [0, 1, false], [1, 1, false, null, true],
+  ], limit: 1 }), [1]);
 });
 
 test("joined guidance cannot lift a read-only veto or invent a speak grant", () => {
