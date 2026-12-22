@@ -1482,6 +1482,9 @@ def inspect_loaded_inbox(
     # Internal retention/retry callers request the entire pending set with zero.
     bound = min(requested, 100) if requested > 0 else len(pending)
     bounded: list[dict[str, Any]] = []
+    # A truncated ordinary drain must still surface later @Bot mentions that
+    # sit behind a long ambient backlog on the same route.
+    prefer_bot_addressed = requested > 0 and not material_only
     for _, mid, path in pending:
         if material_only and not config["material_review"]["enabled"]:
             break
@@ -1495,8 +1498,19 @@ def inspect_loaded_inbox(
         ) is not None:
             continue
         bounded.append(event)
-        if len(bounded) == bound:
+        if not prefer_bot_addressed and len(bounded) == bound:
             break
+    if prefer_bot_addressed and len(bounded) > bound:
+        addressed = [
+            event for event in bounded
+            if event.get("addressed_to_bot") is True or event.get("reply_to_bot") is True
+        ]
+        ambient = [
+            event for event in bounded
+            if event.get("addressed_to_bot") is not True and event.get("reply_to_bot") is not True
+        ]
+        bounded = [*addressed, *ambient][:bound]
+        bounded.sort(key=lambda event: (str(event.get("create_time") or ""), str(event["message_id"])))
     return {
         "ok": True,
         "schema_version": "lark_event_inbox_projection_v0",

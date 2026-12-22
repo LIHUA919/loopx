@@ -1453,7 +1453,7 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
         == "Get"
     )
 
-    # Third turn: idempotent — no duplicate observation or reaction.
+    # Third turn: first-read is idempotent, but unacked @Bot mentions stay urgent.
     third_runner = ReactionPageRunner([_page()])
     third = sync_lark_turn_start_inbox(
         project=project,
@@ -1461,9 +1461,10 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
         runner=third_runner,
         now=datetime(2026, 8, 26, 10, 10, tzinfo=UTC),
     )
-    assert third["status"] == "empty"
+    assert third["status"] == "observed"
     assert third["observation_count"] == 0
-    assert third["agent_read_required"] is False
+    assert third["urgent_pending_count"] == 2
+    assert third["agent_read_required"] is True
     assert third["received_reaction_count"] == 0
     assert not any("reactions" in call for call in third_runner.calls)
 

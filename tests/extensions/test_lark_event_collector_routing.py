@@ -2467,7 +2467,9 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
         assert all(
             type(rank) is int and (route is None or type(route) is int) and type(allowed) is bool
             and (facts is None or (len(facts) == 3 and all(type(flag) is bool for flag in facts)))
-            for rank, route, allowed, facts in payload["rows"]
+            and (len(row) == 4 or (len(row) == 5 and type(row[4]) is bool))
+            for row in payload["rows"]
+            for rank, route, allowed, facts in (row[:4],)
         )
         assert len(json.dumps(payload).encode()) < 1_000_000
         sizes.append(len(payload["rows"]))
@@ -2493,3 +2495,43 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
     assert "reply_guidance" not in observed[1]
     assert selected == [observed[0], observed[100], observed[-1], primary[0]]
     assert len(sizes) == 2
+
+
+def test_routed_drain_prefers_later_bot_mentions_over_older_ambient_chatter(
+    tmp_path: Path,
+) -> None:
+    project, collector, first_chat, second_chat = _two_route_config(tmp_path)
+    ambient = [
+        {
+            "schema_version": "lark_event_inbox_event_v0",
+            "message_id": f"om_ambient_{index:02d}",
+            "content": f"ambient chatter {index}",
+            "chat_id": first_chat,
+            "create_time": f"2026-08-25T00:{index:02d}:00Z",
+        }
+        for index in range(20)
+    ]
+    mention = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "message_id": "om_live_mention",
+        "content": "@Shared Context Bot please review the latest diff.",
+        "chat_id": second_chat,
+        "create_time": "2026-08-25T01:00:00Z",
+        "mentions": [{"name": "Shared Context Bot"}],
+    }
+    receipt = ingest_routed_lark_event_inbox(
+        project=project,
+        config_path=collector,
+        events=[*ambient, mention],
+        execute=True,
+    )
+    page = inspect_routed_lark_event_inbox(
+        project=project, config_path=collector, limit=20,
+    )
+
+    assert receipt["accepted_count"] == 21
+    assert page["pending_count"] == 21
+    assert page["returned_count"] == 20
+    assert "om_live_mention" in {item["message_id"] for item in page["items"]}
+    assert page["items"][-1]["message_id"] == "om_live_mention"
+    assert page["items"][-1]["addressed_to_bot"] is True

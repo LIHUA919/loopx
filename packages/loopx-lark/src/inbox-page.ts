@@ -2,6 +2,7 @@
 // receives neither provider identities nor message bodies and grants no rights.
 type Candidate = readonly [
   rank: number, joinedRoute: number | null, replyAllowed: boolean, request?: RequestFacts | null,
+  botAddressed?: boolean,
 ];
 
 export function selectRoutedInboxPage(
@@ -9,9 +10,16 @@ export function selectRoutedInboxPage(
 ): number[] {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Expected a positive page size");
   const chronological = (a: number, b: number) => rows[a]![0] - rows[b]![0];
+  // Unacknowledged @Bot mentions and verified bot replies keep a drain slot
+  // even when older ambient chatter would otherwise fill the page.
+  const selected = rows.flatMap((row, index) => row[4] === true ? [index] : [])
+    .sort(chronological).slice(0, limit);
+  if (selected.length === limit) return selected.sort(chronological);
+  const chosen = new Set(selected);
   const priority: number[] = [];
   const waiting = new Map<number, number[]>();
   rows.forEach(([, route, allowed], index) => {
+    if (chosen.has(index)) return;
     if (route === null || allowed === true) {
       priority.push(index);
     } else {
@@ -21,8 +29,8 @@ export function selectRoutedInboxPage(
     }
   });
 
-  const selected = priority.sort(chronological).slice(0, limit);
-  if (selected.length === limit) return selected;
+  selected.push(...priority.sort(chronological).slice(0, limit - selected.length));
+  if (selected.length === limit) return selected.sort(chronological);
   // Take one per observing group per round, starting with the oldest head.
   let queues = [...waiting.values()].map(q => q.sort(chronological));
   queues.sort((a, b) => chronological(a[0]!, b[0]!));

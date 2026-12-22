@@ -165,13 +165,19 @@ def _select_bounded_routed_items(
     def chronological(item: Mapping[str, Any]) -> tuple[str, str]:
         return str(item.get("create_time") or ""), str(item["message_id"])
 
+    def bot_addressed(item: Mapping[str, Any]) -> bool:
+        return item.get("addressed_to_bot") is True or item.get("reply_to_bot") is True
+
     # Configured routes alone form a single chronological stream. No joined
     # group can compete for a slot, so a cold CLI needs no policy worker.
+    # Bot-addressed items still take the page before older ambient chatter.
     if not joined_items:
-        return sorted(items, key=chronological)[:cap]
+        addressed = sorted((item for item in items if bot_addressed(item)), key=chronological)
+        ambient = sorted((item for item in items if not bot_addressed(item)), key=chronological)
+        return sorted([*addressed, *ambient][:cap], key=chronological)
     keys = [chronological(item) for item in items]
     ranks = {key: i for i, key in enumerate(sorted(set(keys)))}
-    rows: list[tuple[int, int | None, bool, tuple[bool, bool, bool] | None]] = []
+    rows: list[tuple[int, int | None, bool, tuple[bool, bool, bool] | None, bool]] = []
     routes: dict[str, int] = {}
     window: list[int] = []
 
@@ -202,7 +208,10 @@ def _select_bounded_routed_items(
             if key not in routes and len(window) >= 16_000:
                 window = sorted(select(final=False))
             route = routes.setdefault(key, len(routes))
-        rows.append((ranks[keys[index]], route, item.get("outbound_reply_allowed") is True, facts))
+        rows.append((
+            ranks[keys[index]], route, item.get("outbound_reply_allowed") is True, facts,
+            bot_addressed(item),
+        ))
         window.append(index)
     return [items[i] for i in select(final=True)]
 
