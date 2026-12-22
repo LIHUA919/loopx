@@ -1330,6 +1330,7 @@ def test_turn_start_sync_requires_an_agent_material_triage_lane(
 
 def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_readonly(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from loopx.extensions.lark.event_collector_routes import (
         reconcile_lark_event_collector_route,
@@ -1453,6 +1454,12 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
         == "Get"
     )
 
+    # Legacy ledgers recorded first reads before urgent_message_ids existed.
+    reads_path = inbox / "reactions" / "turn-start-reads.json"
+    reads_payload = json.loads(reads_path.read_text(encoding="utf-8"))
+    reads_payload.pop("urgent_message_ids", None)
+    reads_path.write_text(json.dumps(reads_payload), encoding="utf-8")
+
     # Third turn: first-read is idempotent, but unacked @Bot mentions stay urgent.
     third_runner = ReactionPageRunner([_page()])
     third = sync_lark_turn_start_inbox(
@@ -1462,11 +1469,38 @@ def test_turn_start_sync_mixed_routes_acknowledges_addressed_only_and_skips_read
         now=datetime(2026, 8, 26, 10, 10, tzinfo=UTC),
     )
     assert third["status"] == "observed"
-    assert third["observation_count"] == 0
+    assert third["observation_count"] == 2
     assert third["urgent_pending_count"] == 2
     assert third["agent_read_required"] is True
     assert third["received_reaction_count"] == 0
     assert not any("reactions" in call for call in third_runner.calls)
+
+    monkeypatch.setattr(
+        lark_inbox_cli,
+        "_resolve_lark_activation",
+        lambda *_args, **_kwargs: {},
+    )
+    monkeypatch.setattr(
+        lark_inbox_cli,
+        "sync_lark_turn_start_inbox",
+        lambda **_kwargs: third,
+    )
+    dispatch = dispatch_turn_start_hooks(
+        [
+            lark_inbox_cli.build_lark_turn_start_inbox_hook(
+                project=project,
+                config_path=config,
+                runtime_root_arg=None,
+                required_read_command="loopx lark-inbox drain --goal-id fixture",
+            )
+        ]
+    )
+    assert dispatch["failures"] == []
+    assert dispatch["results"][0]["status"] == "observed"
+    assert dispatch["results"][0]["observation_count"] >= 2
+    assert dispatch["results"][0]["agent_read_required"] is True
+    monkeypatch.undo()
+    assert "urgent_message_ids" in json.loads(reads_path.read_text(encoding="utf-8"))
 
     # Processing lifecycle adds OnIt while retaining Get by default on the WS-captured reply.
     processing_calls: list[list[str]] = []

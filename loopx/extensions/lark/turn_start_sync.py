@@ -50,6 +50,7 @@ from .group_history import (
 )
 from .group_history_cursor import group_history_source_fingerprint
 from .inbox_reactions import (
+    _event_bot_addressed,
     _load_turn_start_reads,
     ensure_lark_event_inbox_received_reaction,
     lark_inbox_pending_turn_start_read_message_ids,
@@ -211,17 +212,6 @@ def _events_for_route(
         )
         is LarkTopicEventDecisionReason.MATCHED
     ]
-
-
-def _event_bot_addressed(event: Mapping[str, Any] | None) -> bool:
-    return bool(
-        event is not None
-        and event.get("historical_context_only") is not True
-        and (
-            event.get("addressed_to_bot") is True
-            or event.get("reply_to_bot") is True
-        )
-    )
 
 
 def _unacked_reply_route_bot_mention_count(
@@ -1080,6 +1070,10 @@ def sync_lark_turn_start_inbox(
         except (OSError, TypeError, ValueError):
             urgent_pending_count = 0
     agent_read_required = bool(observation_count or urgent_pending_count)
+    # observed requires a positive observation_count. Sticky unacked mentions
+    # reuse the bounded urgent pending count when this turn placed no new reads.
+    if agent_read_required and observation_count == 0:
+        observation_count = urgent_pending_count
     if failures and agent_read_required:
         status = "partial"
         error_code = "route_sync_partial"

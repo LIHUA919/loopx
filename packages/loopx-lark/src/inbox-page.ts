@@ -10,10 +10,16 @@ export function selectRoutedInboxPage(
 ): number[] {
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Expected a positive page size");
   const chronological = (a: number, b: number) => rows[a]![0] - rows[b]![0];
-  // Unacknowledged @Bot mentions and verified bot replies keep a drain slot
-  // even when older ambient chatter would otherwise fill the page.
-  const selected = rows.flatMap((row, index) => row[4] === true ? [index] : [])
-    .sort(chronological).slice(0, limit);
+  const mentionFirst = (a: number, b: number) => {
+    const mentionOrder = Number(rows[b]![4] === true) - Number(rows[a]![4] === true);
+    return mentionOrder || chronological(a, b);
+  };
+  // Configured and reply-granted @Bot mentions keep a drain slot ahead of
+  // ambient chatter. Observe-only joined mentions stay behind that trusted
+  // lane so a joined chat cannot occupy the whole page.
+  const selected = rows.flatMap((row, index) => (
+    row[4] === true && (row[1] === null || row[2] === true) ? [index] : []
+  )).sort(chronological).slice(0, limit);
   if (selected.length === limit) return selected.sort(chronological);
   const chosen = new Set(selected);
   const priority: number[] = [];
@@ -31,8 +37,9 @@ export function selectRoutedInboxPage(
 
   selected.push(...priority.sort(chronological).slice(0, limit - selected.length));
   if (selected.length === limit) return selected.sort(chronological);
-  // Take one per observing group per round, starting with the oldest head.
-  let queues = [...waiting.values()].map(q => q.sort(chronological));
+  // Take one per observing group per round. Mentions lead each joined queue
+  // so later joined backlog cannot hide an unacked joined @Bot mention.
+  let queues = [...waiting.values()].map(q => q.sort(mentionFirst));
   queues.sort((a, b) => chronological(a[0]!, b[0]!));
   for (let round = 0; queues.length && selected.length < limit; round++) {
     for (const queue of queues) {
