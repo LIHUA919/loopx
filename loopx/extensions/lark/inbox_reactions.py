@@ -177,6 +177,43 @@ def _event_bot_addressed(event: Mapping[str, Any] | None) -> bool:
     )
 
 
+def _turn_start_reads_payload(inbox: Path) -> Mapping[str, Any] | None:
+    path = _turn_start_reads_path(inbox)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("lark inbox turn-start reads are unreadable") from exc
+    if not isinstance(payload, Mapping):
+        raise ValueError("lark inbox turn-start reads schema is invalid")
+    return payload
+
+
+def _legacy_urgent_ids_from_recorded(
+    *, inbox: Path, message_ids: set[str], processed: set[str]
+) -> set[str]:
+    pending_ids = {mid for mid in message_ids if mid not in processed}
+    return {
+        str(event["message_id"])
+        for event in _captured_events_for_ids(inbox, pending_ids)
+        if _event_bot_addressed(event)
+    }
+
+
+def _urgent_ids_preserving_legacy(
+    *, inbox: Path, message_ids: set[str], processed: set[str]
+) -> set[str]:
+    """Load urgent ids, reconstructing them when a legacy ledger omitted the field."""
+
+    payload = _turn_start_reads_payload(inbox)
+    if payload is not None and "urgent_message_ids" in payload:
+        return _load_turn_start_urgent_ids(inbox)
+    return _legacy_urgent_ids_from_recorded(
+        inbox=inbox, message_ids=message_ids, processed=processed,
+    )
+
+
 def ensure_lark_inbox_turn_start_urgent_ids(*, inbox: Path) -> None:
     """Backfill urgent ids for already-read mentions recorded before the ledger field."""
 
@@ -184,22 +221,14 @@ def ensure_lark_inbox_turn_start_urgent_ids(*, inbox: Path) -> None:
     if not path.is_file():
         return
     with exclusive_file_lock(path, operation="lark_inbox_turn_start_reads"):
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError("lark inbox turn-start reads are unreadable") from exc
-        if not isinstance(payload, Mapping):
-            raise ValueError("lark inbox turn-start reads schema is invalid")
-        if "urgent_message_ids" in payload:
+        payload = _turn_start_reads_payload(inbox)
+        if payload is None or "urgent_message_ids" in payload:
             return
         message_ids = _load_turn_start_reads(inbox)
         processed = _load_processed(inbox / PROCESSED_STATE_FILENAME)
-        pending_ids = {mid for mid in message_ids if mid not in processed}
-        urgent_ids = {
-            str(event["message_id"])
-            for event in _captured_events_for_ids(inbox, pending_ids)
-            if _event_bot_addressed(event)
-        }
+        urgent_ids = _legacy_urgent_ids_from_recorded(
+            inbox=inbox, message_ids=message_ids, processed=processed,
+        )
         write_private_json_atomic(
             path,
             {
@@ -257,8 +286,10 @@ def record_lark_inbox_turn_start_reads(
         )
         if not newly_recorded:
             return 0
+        urgent = _urgent_ids_preserving_legacy(
+            inbox=inbox, message_ids=existing, processed=processed,
+        )
         existing.update(newly_recorded)
-        urgent = _load_turn_start_urgent_ids(inbox)
         urgent.update(
             mid for mid in urgent_message_ids
             if mid in newly_recorded and MESSAGE_ID_PATTERN.fullmatch(str(mid))
@@ -298,8 +329,12 @@ def lark_inbox_pending_turn_start_read_message_ids(*, inbox: Path) -> list[str]:
             candidate_ids=message_ids,
             processed=processed,
         )
-        if pending != message_ids:
-            urgent = _load_turn_start_urgent_ids(inbox)
+        payload = _turn_start_reads_payload(inbox)
+        missing_urgent_field = payload is None or "urgent_message_ids" not in payload
+        if pending != message_ids or missing_urgent_field:
+            urgent = _urgent_ids_preserving_legacy(
+                inbox=inbox, message_ids=message_ids, processed=processed,
+            )
             write_private_json_atomic(
                 path,
                 {
