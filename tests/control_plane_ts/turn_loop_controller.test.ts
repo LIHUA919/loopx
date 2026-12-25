@@ -239,7 +239,7 @@ test("selection bookkeeping is distinct from a task effect only with the origina
   }
 });
 
-test("scheduled_followup backs off zero-write quota_exhausted replans and excludes quota_exhausted choices", () => {
+test("scheduled_followup backs off zero-write quota_exhausted and retryable host_failure replans and excludes quota_exhausted choices", () => {
   const replanObligation = "replan-quota-fixture";
   const replanInstance = "managed-session.replan.fixture";
   const replanBinding = settlementIdentityPayload({
@@ -456,6 +456,52 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     assert.equal(res.ok, true);
     assert.deepEqual((res.value as JsonObject).followups, [{}]);
   }
+
+  const transportLost = {schema_version: "loopx_turn_host_failure_v0", kind: "transport_lost", attempt: 1,
+    retryable: true, retry: {strategy: "same_configuration", max_attempts: 3, backoff_seconds: 10}};
+  const timeout = {schema_version: "loopx_turn_host_failure_v0", kind: "executor_timeout", attempt: 1,
+    retryable: true, retry: {strategy: "same_configuration", max_attempts: 2, backoff_seconds: 5}};
+  const authFailed = {schema_version: "loopx_turn_host_failure_v0", kind: "auth_failed", attempt: 1, retryable: false};
+  const followReplan = (check: JsonObject, waitCount = 1) => controllerRequest({
+    operation: "scheduled_followup",
+    decision: replanDecision,
+    actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+    obligation: replanObligation,
+    wait_count: waitCount,
+    checks: [check],
+  });
+  const transportRes = followReplan(makeReplanCheck(transportLost, "transport_lost"));
+  assert.equal(transportRes.ok, true);
+  assert.deepEqual((transportRes.value as JsonObject).followups, [{recheck_after_seconds: 60}]);
+  const transportBackoff = followReplan(makeReplanCheck(transportLost, "transport_lost"), 2);
+  assert.equal(transportBackoff.ok, true);
+  assert.deepEqual((transportBackoff.value as JsonObject).followups, [{recheck_after_seconds: 120}]);
+  const timeoutRes = followReplan(makeReplanCheck(timeout, "executor_timeout"));
+  assert.equal(timeoutRes.ok, true);
+  assert.deepEqual((timeoutRes.value as JsonObject).followups, [{recheck_after_seconds: 60}]);
+  for (const [check, waitCount] of [
+    [makeReplanCheck(transportLost, "transport_lost"), 3],
+    [makeReplanCheck(timeout, "executor_timeout"), 2],
+    [makeReplanCheck(authFailed, "auth_failed"), 1],
+    [makeReplanCheck(transportLost, "transport_lost", {quota_slot_spend_count: 1}), 1],
+    [makeReplanCheck(transportLost, "transport_lost", {
+      effects: {host_invoked: true, state_written: true, quota_spent: false, scheduler_acknowledged: false},
+    }), 1],
+  ] as const) {
+    const res = followReplan(check, waitCount);
+    assert.equal(res.ok, true);
+    assert.deepEqual((res.value as JsonObject).followups, [{}]);
+  }
+  const inconsistent = makeReplanCheck(transportLost, "transport_lost");
+  inconsistent.review_observation.inspection.journal_consistent = false;
+  const inconsistentRes = followReplan(inconsistent);
+  assert.equal(inconsistentRes.ok, true);
+  assert.deepEqual((inconsistentRes.value as JsonObject).followups, [{}]);
+  const missingJournal = makeReplanCheck(transportLost, "transport_lost");
+  const {review_observation: _unusedObservation, ...withoutJournal} = missingJournal;
+  const missingJournalRes = followReplan(withoutJournal);
+  assert.equal(missingJournalRes.ok, true);
+  assert.deepEqual((missingJournalRes.value as JsonObject).followups, [{}]);
 
   const choiceSource = {
     ok: true,
