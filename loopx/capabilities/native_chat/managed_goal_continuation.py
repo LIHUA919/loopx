@@ -431,6 +431,32 @@ def _pending_replan(
     return None
 
 
+def _fail_closed_host_failure_hold(turn: Mapping[str, Any], original: Mapping[str, Any] | None) -> bool:
+    """A scheduled retry is not a hold. Only a host_failure that cannot be offered again is."""
+    if not isinstance(original, Mapping) or original.get("result_kind") != "host_failure":
+        return False
+    due = quota_cooldown_due_ms(turn)
+    if due is not None and due > time.time_ns() // 1_000_000:
+        return False
+    from .steward_monitor_turns import (
+        ADVANCEMENT_ADMISSION_RETRY_SUFFIX,
+        ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
+        ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX,
+        ADVANCEMENT_QUOTA_RETRY_PREFIX,
+        _is_precommit_retryable_advancement_turn,
+    )
+    from ...control_plane.runtime.time import parse_timestamp
+
+    client_id = turn.get("client_turn_id")
+    operation = client_id.removeprefix("managed.") if isinstance(client_id, str) else ""
+    if (operation.endswith((ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX, ADVANCEMENT_ADMISSION_RETRY_SUFFIX))
+            or ADVANCEMENT_QUOTA_RETRY_PREFIX in operation):
+        return True
+    completed = parse_timestamp(turn.get("completed_at"))
+    later = (completed.timestamp() + ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS + 1) if completed else None
+    return not (later is not None and _is_precommit_retryable_advancement_turn(turn, now=later))
+
+
 def _next_advancement(
     store: Any, actor: dict[str, Any], *, base: str, todo_ids: set[str],
     on_retained: Callable[[str, Mapping[str, Any], bool, Mapping[str, Any] | None], None] | None = None,
@@ -575,7 +601,7 @@ def _next_advancement(
                 record_check(controller, actor["session_id"], "admission_failed", **(drift_facts or {}))
             # Fail-closed host_failure holds the original attempt. It is not a
             # wait, but it still exhausts this revision's advancement offers.
-            if on_hold and isinstance(original, Mapping) and original.get("result_kind") == "host_failure":
+            if on_hold and _fail_closed_host_failure_hold(turn, original):
                 on_hold()
             return None
         receipt = result.get("receipt")
@@ -709,7 +735,7 @@ def _next_advancement(
     )
     # Manual progress must be followed by a fresh decision for that Todo.
     offered = candidate_operation if (due and not recovered) or (next_step is not None and recovered <= fresh) else None
-    if offered is None and on_hold and executions and executions[-1].get("result_kind") == "host_failure":
+    if offered is None and on_hold and _fail_closed_host_failure_hold(final_turn, executions[-1] if executions else None):
         on_hold()
     return offered
 

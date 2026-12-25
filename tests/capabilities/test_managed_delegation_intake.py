@@ -156,9 +156,34 @@ def test_retry_requires_positive_proof_of_no_dispatch(steward, waiting_member, t
     assert tick() is None
 
 
-def test_pending_delegation_reaches_member_held_by_host_failure(steward, tmp_path, monkeypatch):
+def _exhaust_advancement_timeout(tick, finish_turn, runtime, monkeypatch, task):
+    from loopx.capabilities.native_chat import managed_retry, steward_monitor_turns
     from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
 
+    def timeout(*_args, **_kwargs):
+        raise BuiltInHostError("fixture executor timeout", failure_kind="executor_timeout")
+
+    monkeypatch.setattr(managed_retry, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+    held = []
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", timeout)
+        first = tick()
+        assert first and first["loopx_request"]["todo_id"] == task
+        held.append(finish_turn(runtime, first))
+        retry = tick()
+        assert retry and retry["client_turn_id"].endswith(".precommit-retry")
+        held.append(finish_turn(runtime, retry))
+    for turn in held:
+        native = turn["response"]["native_loopx"]
+        assert native["result_kind"] == "host_failure", native
+        assert native["effects"]["host_invoked"] is True
+        assert native["host_failure"]["kind"] == "executor_timeout"
+    assert tick() is None
+    return held
+
+
+def test_pending_delegation_reaches_member_held_by_host_failure(steward, tmp_path, monkeypatch):
     service, row, owner, task, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, "sqlite", validator=False,
         candidate={"result_kind": "wait", "classification": "observation",
@@ -172,19 +197,7 @@ def test_pending_delegation_reaches_member_held_by_host_failure(steward, tmp_pat
     def tick():
         return continuation.advance_idle_session(service, actor)
 
-    def timeout(*_args, **_kwargs):
-        raise BuiltInHostError("fixture executor timeout", failure_kind="executor_timeout")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", timeout)
-        first = tick()
-        assert first and first["loopx_request"]["todo_id"] == task
-        original = finish(runtime, first)
-    native = original["response"]["native_loopx"]
-    assert native["result_kind"] == "host_failure", native
-    assert native["effects"]["host_invoked"] is True
-    assert native["host_failure"]["kind"] == "executor_timeout"
-    assert tick() is None
+    original, retried = _exhaust_advancement_timeout(tick, finish, runtime, monkeypatch, task)
     incoming = _deliver(runtime, actor)
     before = capture.stat().st_size
     review = tick()
@@ -201,5 +214,67 @@ def test_pending_delegation_reaches_member_held_by_host_failure(steward, tmp_pat
     assert turn["sandboxPolicy"]["type"] == "readOnly"
     assert incoming["request_id"] in _worker_inbox(turn["input"][0]["text"])
     assert tick() is None
+    assert store.load_turn(sid, original["turn_id"]) == original
+    assert store.load_turn(sid, retried["turn_id"]) == retried
+    assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", task)["todo"]["status"] == "open"
+
+
+def test_scheduled_host_failure_retry_does_not_admit_idle_delegation(steward, tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+
+    service, row, owner, task, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, "sqlite", validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Awaiting an independent check.", "next_action": "Wait for new evidence."},
+    )
+    store, runtime, *_ = steward
+    sid, agent = row["session_id"], owner["agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+
+    def timeout(*_args, **_kwargs):
+        raise BuiltInHostError("fixture executor timeout", failure_kind="executor_timeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", timeout)
+        first = continuation.advance_idle_session(service, actor)
+        original = finish(runtime, first)
+    assert original["response"]["native_loopx"]["host_failure"]["kind"] == "executor_timeout"
+    assert continuation.advance_idle_session(service, actor) is None
+    _deliver(runtime, actor)
+    before = capture.read_bytes()
+    assert continuation.advance_idle_session(service, actor) is None
+    assert capture.read_bytes() == before
+    assert store.load_turn(sid, first["turn_id"]) == original
+    assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", task)["todo"]["status"] == "open"
+
+
+def test_quota_cooldown_does_not_admit_idle_delegation(steward, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    service, session, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, "sqlite")
+    store, runtime, *_ = steward
+    sid, agent = session["session_id"], owner["agent_id"]
+    fake = Path(runtime.codex_bin)
+    marker = 'if "typed terminal failure" in json.dumps(request.get("params") or {}):'
+    source = fake.read_text()
+    fake.write_text(source.replace(marker, "if True:").replace(
+        '"codexErrorInfo": "cyberPolicy"', '"codexErrorInfo": "usageLimitExceeded"',
+    ))
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    first = continuation.advance_idle_session(service, actor)
+    original = finish(runtime, first)
+    native = original["response"]["native_loopx"]
+    assert native["result_kind"] == "host_failure" and native["error_code"] == "quota_exhausted"
+    assert continuation.advance_idle_session(service, actor) is None
+    status = continuation.continuation_status(runtime, session)
+    assert status["state"] == "scheduled" and status["next_eligible_at_ms"] > status["checked_at_ms"]
+    _deliver(runtime, actor)
+    before = capture.read_bytes()
+    assert continuation.advance_idle_session(service, actor) is None
+    assert capture.read_bytes() == before
+    held = continuation.continuation_status(runtime, session)
+    assert held.get("next_eligible_at_ms") == status["next_eligible_at_ms"]
     assert store.load_turn(sid, first["turn_id"]) == original
     assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", task)["todo"]["status"] == "open"
