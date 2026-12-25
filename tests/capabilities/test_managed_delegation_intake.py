@@ -1,4 +1,4 @@
-"""A new manager request can reach a member whose previous work is waiting."""
+"""A new manager request can reach a member whose previous work is waiting or held."""
 import json
 from datetime import datetime, timedelta
 
@@ -154,3 +154,52 @@ def test_retry_requires_positive_proof_of_no_dispatch(steward, waiting_member, t
     turn, = launches()
     assert incoming in _worker_inbox(turn["input"][0]["text"])
     assert tick() is None
+
+
+def test_pending_delegation_reaches_member_held_by_host_failure(steward, tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError
+
+    service, row, owner, task, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, "sqlite", validator=False,
+        candidate={"result_kind": "wait", "classification": "observation",
+                   "summary": "Awaiting an independent check.", "next_action": "Wait for new evidence."},
+    )
+    store, runtime, *_ = steward
+    sid, agent = row["session_id"], owner["agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+
+    def tick():
+        return continuation.advance_idle_session(service, actor)
+
+    def timeout(*_args, **_kwargs):
+        raise BuiltInHostError("fixture executor timeout", failure_kind="executor_timeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", timeout)
+        first = tick()
+        assert first and first["loopx_request"]["todo_id"] == task
+        original = finish(runtime, first)
+    native = original["response"]["native_loopx"]
+    assert native["result_kind"] == "host_failure", native
+    assert native["effects"]["host_invoked"] is True
+    assert native["host_failure"]["kind"] == "executor_timeout"
+    assert tick() is None
+    incoming = _deliver(runtime, actor)
+    before = capture.stat().st_size
+    review = tick()
+    assert review and review["client_turn_id"].startswith("managed.replan.")
+    assert review["loopx_request"]["idle_delegation"]["frontier_revision"] == incoming["request_id"] + ":1"
+    assert review["loopx_request"]["todo_id"] is None
+    done = finish(runtime, review)
+    assert done["status"] == "completed", done.get("error")
+    result = done["response"]["native_loopx"]
+    assert result["result_kind"] == "wait", result
+    assert not result["effects"]["quota_spent"] and not result["effects"]["state_written"]
+    calls = (json.loads(line) for line in capture.read_bytes()[before:].splitlines())
+    turn, = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert turn["sandboxPolicy"]["type"] == "readOnly"
+    assert incoming["request_id"] in _worker_inbox(turn["input"][0]["text"])
+    assert tick() is None
+    assert store.load_turn(sid, first["turn_id"]) == original
+    assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", task)["todo"]["status"] == "open"

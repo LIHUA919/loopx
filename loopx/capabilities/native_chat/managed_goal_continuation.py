@@ -332,6 +332,7 @@ def _resolve_managed_advancement_operation_id(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
     on_wait: Callable[[bool, int | None], None] | None = None,
+    on_hold: Callable[[], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
@@ -343,7 +344,7 @@ def _resolve_managed_advancement_operation_id(
         store, actor, base=revision or advancement_turn_id(todo), todo_ids={str(todo.get("todo_id") or "")},
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
-        ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit, recover=recover,
+        ), max_turns=max_turns, on_wait=on_wait, on_hold=on_hold, on_limit=on_limit, recover=recover,
         quota_recover=quota_recover, controller=controller, index=index, wake_decision=wake_decision,
     )
 
@@ -436,6 +437,7 @@ def _next_advancement(
     controller: Any = None, choices: Mapping[str, str] | None = None, index: ManagedHistory | None = None,
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
     on_wait: Callable[[bool, int | None], None] | None = None,
+    on_hold: Callable[[], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
@@ -571,6 +573,10 @@ def _next_advancement(
             # is an admission failure, not the wait of an excluded sibling.
             if choices and controller is not None and following is not None:
                 record_check(controller, actor["session_id"], "admission_failed", **(drift_facts or {}))
+            # Fail-closed host_failure holds the original attempt. It is not a
+            # wait, but it still exhausts this revision's advancement offers.
+            if on_hold and isinstance(original, Mapping) and original.get("result_kind") == "host_failure":
+                on_hold()
             return None
         receipt = result.get("receipt")
         lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else {}
@@ -702,7 +708,10 @@ def _next_advancement(
         allow_host_execution_preparation=True,
     )
     # Manual progress must be followed by a fresh decision for that Todo.
-    return candidate_operation if (due and not recovered) or (next_step is not None and recovered <= fresh) else None
+    offered = candidate_operation if (due and not recovered) or (next_step is not None and recovered <= fresh) else None
+    if offered is None and on_hold and executions and executions[-1].get("result_kind") == "host_failure":
+        on_hold()
+    return offered
 
 
 def current_advancement_choice(
@@ -1045,9 +1054,11 @@ def advance_idle_session(
         # No selector can accidentally pick a displaced edit in the project directory.
         rows = [row for row in rows if (build_delivery_workspace_causality(row) or {}).get("requirement") == "not_required"]
 
-    # Only observed stops permit an idle intake check. An empty snapshot,
-    # failed admission or unavailable lease alone is insufficient.
+    # Only observed stops and fail-closed host_failure holds permit an idle
+    # intake check. An empty snapshot, failed admission or unavailable lease
+    # alone is insufficient.
     has_wait = False
+    has_hold = False
 
     def retained_wait(read_only: bool, deadline: int | None = None) -> None:
         nonlocal has_wait
@@ -1061,6 +1072,10 @@ def advance_idle_session(
             **({"task_read_only": True} if read_only else {}),
             **drift_facts,
         )
+
+    def retained_hold() -> None:
+        nonlocal has_hold
+        has_hold = True
 
     decision_snapshots: _BoundDecisionSnapshotCache = {}
 
@@ -1111,7 +1126,7 @@ def advance_idle_session(
     def idle_delegation_replan(*, require_pending: bool = False) -> dict[str, Any] | None:
         from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
 
-        revision = pending_delegation_revision(guard, agent) if has_wait else None
+        revision = pending_delegation_revision(guard, agent) if has_wait or has_hold else None
         if require_pending and not revision:
             return None
         digest = advancement_snapshot_digest(all_todos, agent) if revision else None
@@ -1128,7 +1143,7 @@ def advance_idle_session(
             return None
         tid = str(row["todo_id"])
         candidate = _resolve_managed_advancement_operation_id(
-            service.store, actor, row, revision=revisions[tid], on_wait=retained_wait,
+            service.store, actor, row, revision=revisions[tid], on_wait=retained_wait, on_hold=retained_hold,
             recover=recovery_probe(service, actor, todo_id=tid),
             quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
             decision_builder=partial(decision_for, tid), controller=service.controller, index=index,
@@ -1159,7 +1174,7 @@ def advance_idle_session(
 
         operation = _next_advancement(
             service.store, actor, base=choice_operation(choices), todo_ids=set(choices),
-            decision_for=decision_for, on_wait=retained_wait,
+            decision_for=decision_for, on_wait=retained_wait, on_hold=retained_hold,
             recover=recovery_probe(service, actor, choices=choices),
             quota_recover=quota_recovery_probe(service, actor, choices=choices),
             on_retained=retain, controller=service.controller, choices=choices, index=index,
