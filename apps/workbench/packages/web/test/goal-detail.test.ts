@@ -5,6 +5,7 @@ import {
   fetchGoalDetail,
   parseGoalDetail,
 } from '../src/loopx/goal-detail.js';
+import { failureLabel, LoopxStatusError, loopxFailureOf } from '../src/loopx/status.js';
 
 const goalId = 'goal-26a400f5-e498-4100-8e7f-292fc9dd1c88';
 
@@ -199,5 +200,97 @@ test('fetchGoalDetail keeps shared transport alive while any caller remains, abo
     await new Promise(resolve => setTimeout(resolve, 10));
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+// Issue #13388: status_api.py answers a scoped read for an unmigrated Goal with
+// 503 {ok:false, error_code:'canonical_authority_required', error:'This Goal needs a storage
+// upgrade. Open its storage settings to review recovery.'} — a backup-then-migrate storage
+// review, not an outage a Retry can clear.
+const authorityRequired = () => new Response(
+  JSON.stringify({ ok: false, error_code: 'canonical_authority_required', error: 'This Goal needs a storage upgrade. Open its storage settings to review recovery.' }),
+  { status: 503, headers: { 'Content-Type': 'application/json' } },
+);
+
+const rejectedStatusError = async (read: Promise<unknown>): Promise<LoopxStatusError> => {
+  try {
+    await read;
+  } catch (error) {
+    assert.ok(error instanceof LoopxStatusError, 'the read rejects with a LoopxStatusError');
+    return error;
+  }
+  assert.fail('the read should have failed');
+};
+
+test('a 503 canonical_authority_required answer names the Goal and asks for a backup-then-migrate review, not a retry', async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = (async () => authorityRequired()) as typeof fetch;
+  try {
+    const error = await rejectedStatusError(fetchGoalDetail(undefined, goalId));
+    assert.equal(error.kind, 'authority-required');
+    assert.equal(error.message, goalId, 'the failure identifies the affected Goal');
+    assert.deepEqual(loopxFailureOf(error), { kind: 'authority-required', detail: goalId });
+    const review = failureLabel(loopxFailureOf(error));
+    assert.ok(review.includes(goalId), 'the review names the affected Goal');
+    assert.ok(review.includes('备份'), 'the review states the backup-before-migration requirement');
+    assert.ok(review.includes('存储设置'), 'the review points at the storage recovery review');
+    assert.ok(!review.includes('Open its storage settings'), 'the raw server text stays hidden');
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('an unrelated 503 or malformed answer stays an anonymous retryable service error', async () => {
+  const saved = globalThis.fetch;
+  try {
+    for (const body of [
+      { ok: false, error_code: 'workspace_status_access_denied', error: 'secret projection detail' },
+      { ok: false, error: 'secret projection detail' },
+      'not-json-at-all',
+    ]) {
+      globalThis.fetch = (async () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status: 503, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+      const error = await rejectedStatusError(fetchGoalDetail(undefined, goalId));
+      assert.equal(error.kind, 'unavailable');
+      assert.equal(error.message, 'status answered 503', 'only the exact error code is special; the server text stays hidden');
+      assert.ok(!failureLabel(loopxFailureOf(error)).includes('secret projection detail'));
+    }
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('the promoted Goal still opens while the unmigrated one is refused', async () => {
+  const saved = globalThis.fetch;
+  const legacyId = 'goal-legacy-needing-upgrade';
+  globalThis.fetch = (async input => String(input).includes(encodeURIComponent(legacyId))
+    ? authorityRequired()
+    : Response.json(scoped({ status: 'active', activation_state: 'active', goal_channel_projection: { display_name: 'promoted' } }))) as typeof fetch;
+  try {
+    const promoted = await fetchGoalDetail(undefined, goalId);
+    assert.equal(promoted.title, 'promoted');
+    const error = await rejectedStatusError(fetchGoalDetail(undefined, legacyId));
+    assert.equal(error.kind, 'authority-required');
+    assert.equal(error.message, legacyId);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('retrying a refused Goal re-issues the same read-only GET and never yields fallback todos', async () => {
+  const saved = globalThis.fetch;
+  const calls: { method: string | undefined; body: unknown }[] = [];
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ method: init?.method, body: init?.body });
+    return authorityRequired();
+  }) as typeof fetch;
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const error = await rejectedStatusError(fetchGoalDetail(undefined, goalId));
+      assert.equal(error.kind, 'authority-required');
+    }
+    assert.deepEqual(calls.map(call => call.method ?? 'GET'), ['GET', 'GET'], 'opening and retrying only read');
+    assert.deepEqual(calls.map(call => call.body ?? null), [null, null], 'the read never carries a mutating body');
+  } finally {
+    globalThis.fetch = saved;
   }
 });

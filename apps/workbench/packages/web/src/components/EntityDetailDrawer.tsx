@@ -12,7 +12,7 @@ import { useMinWidth } from '../hooks';
 import { formatDateTime, t } from '../i18n';
 import { fetchGoalDetail, type LoopxGoalDetail } from '../loopx/goal-detail';
 import { goalConversation } from '../loopx/goal-navigation';
-import type { LoopxAttention, LoopxGoal } from '../loopx/status';
+import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } from '../loopx/status';
 import {
   cleanReadableSummary,
   cleanReviewingSummary,
@@ -262,7 +262,7 @@ export function EntityDetailDrawer({
       .catch((err) => {
         if (!alive || ctrl.signal.aborted) return;
         setGoalDetail(null);
-        setGoalError(err instanceof Error ? err.message : String(err));
+        setGoalError(failureLabel(loopxFailureOf(err)));
         setGoalLoading(false);
       });
     return () => {

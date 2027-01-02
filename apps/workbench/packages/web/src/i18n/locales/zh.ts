@@ -3243,6 +3243,7 @@ export const zh = {
   'loopx.coreDown': '暂时无法连接 LoopX 核心服务，请稍后重试。',
   'loopx.badData': (detail: string) => `LoopX 状态解析失败：${detail}`,
   'loopx.unavailable': (detail: string) => `LoopX 核心暂不可用：${detail}`,
+  'loopx.authorityRequired': (goalId: string) => `目标 ${goalId} 需要先完成存储升级才能读取：迁移会改写这个目标的数据，必须先备份再迁移。请打开该目标的存储设置检查恢复步骤。重试只会重新读取，不会迁移或改写数据。`,
   'loopx.steward': 'LoopX 管家',
   'loopx.stewardConversation': '管家会话',
   'loopx.stewardHelloTitle': '今天要推进什么？',

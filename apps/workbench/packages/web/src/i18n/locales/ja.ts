@@ -3241,6 +3241,7 @@ export const ja: Messages = {
   'loopx.coreDown': 'LoopX コアに接続できません。しばらくしてからもう一度お試しください。',
   'loopx.badData': (detail: string) => `LoopX 状態の解析に失敗：${detail}`,
   'loopx.unavailable': (detail: string) => `LoopX コアは利用できません：${detail}`,
+  'loopx.authorityRequired': (goalId: string) => `ゴール ${goalId} を読むには先にストレージのアップグレードが必要です：移行はこのゴールのデータを書き換えるため、必ずバックアップしてから移行してください。ゴールのストレージ設定で復旧手順を確認してください。再試行は再読み込みのみで、データの移行や書き換えは行いません。`,
   'loopx.steward': 'LoopX 管家',
   'loopx.stewardConversation': '管家との会話',
   'loopx.stewardHelloTitle': '今日は何を進めますか？',

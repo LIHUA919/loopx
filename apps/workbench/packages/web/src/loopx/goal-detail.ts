@@ -232,7 +232,19 @@ async function readGoalDetail(url: string, token: string | undefined, goalId: st
     const body = await response.json().catch(() => null);
     throw new LoopxStatusError('unavailable', body && typeof body === 'object' && 'error' in body ? String((body as { error: unknown }).error) : 'the LoopX core service is down');
   }
-  if (!response.ok) throw new LoopxStatusError('unavailable', `status answered ${response.status}`);
+  if (!response.ok) {
+    // status_api.py answers 503 {ok:false, error_code:'canonical_authority_required'} when a
+    // registered Goal has not completed its canonical authority cutover. That asks for a
+    // backup-then-migrate storage review, so the exact code keeps its own failure kind; any
+    // other body stays an anonymous retryable service error that hides the server's text.
+    if (response.status === 503) {
+      const body = await response.json().catch(() => null);
+      if (body && typeof body === 'object' && (body as { error_code?: unknown }).error_code === 'canonical_authority_required') {
+        throw new LoopxStatusError('authority-required', goalId);
+      }
+    }
+    throw new LoopxStatusError('unavailable', `status answered ${response.status}`);
+  }
   try {
     return parseGoalDetail(await response.json(), goalId);
   } catch (error) {

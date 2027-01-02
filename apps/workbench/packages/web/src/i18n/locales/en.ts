@@ -3245,6 +3245,7 @@ export const en: Messages = {
   'loopx.coreDown': 'LoopX Core is unreachable. Try again shortly.',
   'loopx.badData': (detail: string) => `LoopX status failed to parse: ${detail}`,
   'loopx.unavailable': (detail: string) => `The LoopX core is unavailable: ${detail}`,
+  'loopx.authorityRequired': (goalId: string) => `Goal ${goalId} needs a storage upgrade before it can be read: migration rewrites this Goal's data, so it must be backed up before migrating. Open the Goal's storage settings to review recovery. Retrying re-reads only; it never migrates or rewrites data.`,
   'loopx.steward': 'LoopX steward',
   'loopx.stewardConversation': 'Steward conversation',
   'loopx.stewardHelloTitle': 'What shall we move today?',
