@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Server } from 'node:http';
+import type { Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
@@ -14,6 +14,7 @@ import { LinkTokens } from '../src/link-tokens.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
+import type { LoopxService } from '../src/adapters/loopx/service.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const TOKEN = 'permanent-security-token-0123456789';
@@ -300,4 +301,52 @@ test('SPA HTML static responses enforce strict CSP and security headers without 
   const hostileCsp = workbenchSpaCsp("evil.example; script-src 'unsafe-inline'", 8799);
   assert.ok(!hostileCsp.includes('evil.example'), hostileCsp);
   assert.ok(!/script-src[^;]*unsafe-inline/.test(hostileCsp), hostileCsp);
+});
+
+test('a local launch opens an owner session that can add a folder, while shared links gain nothing', async () => {
+  // The bearer the lifecycle /access now hands the machine's own user is the daemon token:
+  // the session kind is the local owner's, so Add and use works.
+  assert.deepEqual(await (await req('/api/auth/kind', TOKEN)).json(), { kind: 'permanent' });
+  const fresh = mkdtempSync(join(tmpdir(), 'workbench-sec-add-'));
+  const added = await req('/api/workdirs', TOKEN, { method: 'POST', body: JSON.stringify({ path: fresh }) });
+  assert.equal(added.status, 200);
+  const registered = await added.json() as { workdirs: string[] };
+  assert.ok(registered.workdirs.includes(fresh), 'the added folder is registered as a project root');
+
+  // A shared read link — what a launch used to hand out — still cannot register a folder.
+  const readIssued = await (await req('/api/auth/link-tokens', TOKEN, { method: 'POST', body: '{}' })).json() as { token: string };
+  const denied = await req('/api/workdirs', readIssued.token, { method: 'POST', body: JSON.stringify({ path: fresh }) });
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.json() as { error: string }).error, 'read-only link token cannot perform write actions');
+  // The denial names the session kind, which the picker must translate differently from an
+  // unreadable folder (see the web DirectoryPicker guidance tests).
+
+  // No link session is offered the owner's Goal launch: the owner flag follows the bearer.
+  const owners: boolean[] = [];
+  const loopx = {
+    coreEndpoint: new URL('http://127.0.0.1:1/'),
+    handle: async (_req: unknown, res: ServerResponse, _path: string, _url: URL, owner: boolean) => {
+      owners.push(owner);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ owner }));
+      return true;
+    },
+  } as unknown as LoopxService;
+  const probe = createHttpServer({ manager, linkTokens, token: TOKEN, webDir: null, version: 'test', loopx });
+  await new Promise<void>((r) => probe.listen(0, '127.0.0.1', () => r()));
+  const probeBase = `http://127.0.0.1:${(probe.address() as AddressInfo).port}`;
+  try {
+    const capabilities = async (bearer: string) => (await (await fetch(`${probeBase}/api/loopx/capabilities`, {
+      headers: { Authorization: `Bearer ${bearer}` },
+    })).json()) as { owner?: boolean };
+    assert.equal((await capabilities(TOKEN)).owner, true, 'the local owner sees owner capabilities');
+    assert.equal((await capabilities(readIssued.token)).owner, false, 'a shared read link never inherits owner privileges');
+    const opIssued = await (await req('/api/auth/link-tokens', TOKEN, {
+      method: 'POST', body: JSON.stringify({ scope: 'operator' }),
+    })).json() as { token: string };
+    assert.equal((await capabilities(opIssued.token)).owner, false, 'an operator link is still not the owner');
+    assert.deepEqual(owners, [true, false, false]);
+  } finally {
+    probe.close();
+  }
 });

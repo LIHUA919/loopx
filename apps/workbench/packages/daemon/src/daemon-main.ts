@@ -1,4 +1,4 @@
-import { runningThreadCount, serveLifecycle } from './workbench-lifecycle.js';
+import { ownerAccessUrl, runningThreadCount, serveLifecycle } from './workbench-lifecycle.js';
 import { once } from 'node:events';
 import { dirname, delimiter } from 'node:path';
 import { isWorkbenchDependency } from './adapters/session-location.js';
@@ -393,7 +393,7 @@ async function main(): Promise<void> {
       url, appDir: dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url))))),
       dataDir: config.dataDir, coreUrl: coreUrl().toString(),
       running: () => runningThreadCount(manager, loopx.handoffs),
-      loginLink: async () => `${url}/#token=${(await linkTokens.issue()).token}`,
+      accessUrl: async () => ownerAccessUrl(url, config.token),
       shutdown: () => shutdown('workbench stop'),
     });
   }

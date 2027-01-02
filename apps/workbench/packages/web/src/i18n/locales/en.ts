@@ -1713,6 +1713,7 @@ export const en: Messages = {
   'dir.noBrowse': 'The service on this machine cannot browse the home directory yet. Update it, or enter the project path under "Available directories".',
   'dir.notFound': 'This directory was not found. It may have been moved or deleted.',
   'dir.forbidden': 'Cannot browse this directory: it is outside the browsable area, or the current user cannot read it.',
+  'dir.sessionReadonly': 'This session is read-only (opened through a read-only link): the folder itself is readable, but this session cannot add it. Sign in with owner access, or ask for an operator link.',
   'dir.tooWide': 'Open a specific project. The home or root directory itself cannot be added.',
   'dir.unreadable': 'Could not read the directory. Try again.',
   'dir.title': 'Which directory to work in?',

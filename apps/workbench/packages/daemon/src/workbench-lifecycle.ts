@@ -15,10 +15,19 @@ export function runningThreadCount(manager: ThreadManager, handoffs: AgentHandof
     .filter(thread => thread.status === 'running' || handoffs.inProgress(thread.id)).length;
 }
 
+/** The address the local launcher opens: it carries the daemon's own token, so the machine's
+ * user signs in as the local owner (`kind: 'permanent'`) a Workbench session can hold — not as
+ * a shared link, whose every denial (no folder registration, no Goal launch, no host exec)
+ * stays intact. `/access` answers only on the private lifecycle socket, which only this user
+ * can open, and the token never reaches the server: the page scrubs it from the fragment. */
+export function ownerAccessUrl(url: string, token: string): string {
+  return `${url}/#token=${encodeURIComponent(token)}`;
+}
+
 export async function serveLifecycle(socket: string, deps: {
   url: string; appDir: string; dataDir: string; coreUrl: string;
   running: () => number;
-  loginLink: () => Promise<string>;
+  accessUrl: () => Promise<string>;
   shutdown: () => Promise<void>;
 }): Promise<Server> {
   const instance = randomUUID();
@@ -43,7 +52,7 @@ export async function serveLifecycle(socket: string, deps: {
       if (req.headers['x-loopx-instance'] !== instance) return reply(409, { ok: false, error: 'Workbench instance changed; retry status.' });
       if (stopping) return reply(409, { ok: false, error: 'Workbench is stopping.' });
       if (req.method === 'POST' && req.url === '/access') {
-        return reply(200, { ok: true, access_url: await deps.loginLink() });
+        return reply(200, { ok: true, access_url: await deps.accessUrl() });
       }
       if (req.method === 'POST' && (req.url === '/stop' || req.url === '/stop?force=1')) {
         const running = deps.running();

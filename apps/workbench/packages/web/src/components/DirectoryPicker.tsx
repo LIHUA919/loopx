@@ -23,11 +23,17 @@ interface DirectoryPickerProps {
 const missingEndpoint = (error: ApiError): boolean =>
   error.status === 404 && ((error.details as { error?: string } | undefined)?.error === 'not found' || error.message === 'not found');
 
-function explain(error: unknown): string {
+/** The session kind was refused (a read-only link), not the folder: the directory itself is
+ * readable, so pointing at file permissions would mislead. A viewer needs to know what their
+ * session permits before attempting a write. */
+const sessionWriteDenial = (error: ApiError): boolean =>
+  error.status === 403 && /read-only link/.test(error.message);
+
+export function explain(error: unknown): string {
   if (error instanceof ApiError) {
     if (missingEndpoint(error)) return t('dir.noBrowse');
     if (error.status === 404) return t('dir.notFound');
-    if (error.status === 403) return t('dir.forbidden');
+    if (error.status === 403) return sessionWriteDenial(error) ? t('dir.sessionReadonly') : t('dir.forbidden');
     if (/too wide/.test(error.message)) return t('dir.tooWide');
     if (/no such directory/.test(error.message)) return t('dir.notFound');
     if (error.status === 400 && /absolute path/.test(error.message)) return t('dir.absolutePath');
